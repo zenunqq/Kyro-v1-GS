@@ -1,3 +1,4 @@
+#include "pch.h"
 #include "Replication.h"
 #include "../Kyro/Kyro/Public/Offsets.h"
 

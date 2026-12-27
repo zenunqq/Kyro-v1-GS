@@ -1,3 +1,4 @@
+#include "pch.h"
 #include "FortGameMode.h"
 #include "../../Kyro/Kyro/Public/Options.h"
 
@@ -42,7 +43,7 @@ bool StartListen(AFortGameMode* GameMode)
 
     FURL* Url = (FURL*)malloc(FURL::Size());
     memset(Url, 0, FURL::Size());
-    Url->Port = Config::ServerPort;
+    Url->Port = int32(Config::ServerPort);
 
     auto SetWorld = (void (*)(UNetDriver*, UWorld*))FindSetWorld();
     auto Listen = (bool (*)(UNetDriver*, UWorld*, FURL*, bool, FString&))FindInitListen();
@@ -68,7 +69,6 @@ namespace
         auto Native = Stack.GetCurrentNativeFunction();
         auto Saved = Native->ExecFunction;
 
-        Native->ExecFunction = (void (*)(void*, void*))Saved;
         Native->ExecFunction = (void (*)(void*, void*, void*))AFortGameMode::ReadyToStartMatch_Original;
 
         bool Result = Self->ReadyToStartMatch();

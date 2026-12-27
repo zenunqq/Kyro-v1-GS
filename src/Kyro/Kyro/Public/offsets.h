@@ -14,6 +14,7 @@ uint64 FindSendRequestNow();
 uint64 FindGetMaxTickRate();
 uint64 FindEncryptionPatch();
 uint64 FindGameSessionPatch();
+uint64 FindKickPlayer();
 uint64 FindFinishWorldInitialization();
 uint64 FindPickTeam();
 uint64 FindStartAircraftPhase();
