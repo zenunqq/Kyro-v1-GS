@@ -40,16 +40,16 @@ namespace
         const double Version = VersionInfo.FortniteVersion;
 
         if (Version >= 28.00)
-            return L"open Helios_Terrain";
+            return L"open Helios_Terrain?listen";
         if (Version >= 27.00)
-            return L"open Athena_Terrain";
+            return L"open Athena_Terrain?listen";
         if (Version >= 23.00)
-            return L"open Asteria_Terrain";
+            return L"open Asteria_Terrain?listen";
         if (Version >= 19.00)
-            return L"open Artemis_Terrain";
+            return L"open Artemis_Terrain?listen";
         if (Version >= 11.00)
-            return L"open Apollo_Terrain";
-        return L"open Athena_Terrain";
+            return L"open Apollo_Terrain?listen";
+        return L"open Athena_Terrain?listen";
     }
 }
 
@@ -80,6 +80,9 @@ void Main()
     auto World = UWorld::GetWorld();
     World->OwningGameInstance->LocalPlayers.Remove(0);
 
+    RunHooks(PostLoadList);
+    Misc::bHookedAll = true;
+
     UKismetSystemLibrary::ExecuteConsoleCommand(World, FString(PickTerrain()), nullptr);
 
     auto EncryptionFix = FindEncryptionPatch();
@@ -87,10 +90,6 @@ void Main()
         Hooking::Patch<uint8_t>(EncryptionFix, 0x74);
     else
         printf("Encryption patch not found: this version is not supported.\n");
-
-    RunHooks(PostLoadList);
-
-    Misc::bHookedAll = true;
     printf("Server ready on port %d\n", Config::ServerPort);
 }
 

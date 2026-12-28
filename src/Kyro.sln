@@ -1,0 +1,27 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Kyro", "Kyro\Kyro.vcxproj", "{8B6F2C1E-4A43-4F7E-9C6A-1F0E2D3A4B51}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "KyroClient", "client\KyroClient.vcxproj", "{5C2D9E7A-3B14-4D6F-8A2C-7E9F1B3C5D62}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{8B6F2C1E-4A43-4F7E-9C6A-1F0E2D3A4B51}.Debug|x64.ActiveCfg = Debug|x64
+		{8B6F2C1E-4A43-4F7E-9C6A-1F0E2D3A4B51}.Debug|x64.Build.0 = Debug|x64
+		{8B6F2C1E-4A43-4F7E-9C6A-1F0E2D3A4B51}.Release|x64.ActiveCfg = Release|x64
+		{8B6F2C1E-4A43-4F7E-9C6A-1F0E2D3A4B51}.Release|x64.Build.0 = Release|x64
+		{5C2D9E7A-3B14-4D6F-8A2C-7E9F1B3C5D62}.Debug|x64.ActiveCfg = Debug|x64
+		{5C2D9E7A-3B14-4D6F-8A2C-7E9F1B3C5D62}.Debug|x64.Build.0 = Debug|x64
+		{5C2D9E7A-3B14-4D6F-8A2C-7E9F1B3C5D62}.Release|x64.ActiveCfg = Release|x64
+		{5C2D9E7A-3B14-4D6F-8A2C-7E9F1B3C5D62}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

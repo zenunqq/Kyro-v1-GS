@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Player.h"
+#include "../World/FortGameMode.h"
 
 void AFortPlayerControllerAthena::PostLoadHook()
 {
@@ -11,6 +12,17 @@ void AFortPlayerControllerAthena::PostLoadHook()
 
 void AFortPlayerControllerAthena::AcknowledgePossession(UObject* Context, FFrame& Stack)
 {
+    auto Native = Stack.GetCurrentNativeFunction();
+    if (!Native)
+        return;
+
+    const int Slot = (int)Native->GetVTableIndex();
+    if (Slot < 0)
+    {
+        AcknowledgePossession_Original(Context, Stack);
+        return;
+    }
+
     AActor* NewPawn = nullptr;
     Stack.StepCompiledIn(&NewPawn);
     Stack.IncrementCode();
@@ -19,7 +31,6 @@ void AFortPlayerControllerAthena::AcknowledgePossession(UObject* Context, FFrame
     if (!NewPawn)
         return;
 
-    const int Slot = Stack.GetCurrentNativeFunction()->GetVTableIndex();
     auto BasePossess = (void (*)(AFortPlayerControllerAthena*, AActor*))DefaultObjImpl("FortPlayerController")->Vft[Slot];
 
     BasePossess(Controller, NewPawn);
@@ -27,5 +38,30 @@ void AFortPlayerControllerAthena::AcknowledgePossession(UObject* Context, FFrame
 
 void AFortPlayerControllerAthena::AttemptAircraftJump(UObject* Context, FFrame& Stack)
 {
-    AttemptAircraftJump_Prev(Context, Stack);
+    FRotator Rotation{};
+    Stack.StepCompiledIn(&Rotation);
+    Stack.IncrementCode();
+
+    auto World = UWorld::GetWorld();
+    auto GameMode = World ? (AFortGameMode*)World->AuthorityGameMode : nullptr;
+    if (!GameMode)
+        return;
+
+    AFortPlayerControllerAthena* PlayerController = nullptr;
+    static auto AircraftComponentClass = FindClass("FortControllerComponent_Aircraft");
+    if (AircraftComponentClass && Context->IsA(AircraftComponentClass))
+        PlayerController = (AFortPlayerControllerAthena*)((UActorComponent*)Context)->GetOwner();
+    else
+        PlayerController = (AFortPlayerControllerAthena*)Context;
+
+    if (!PlayerController)
+        return;
+
+    PlayerController->StateName = FName(L"Inactive");
+
+    if (PlayerController->Pawn)
+        PlayerController->UnPossess(PlayerController->Pawn);
+
+    GameMode->RestartPlayer(PlayerController);
+    PlayerController->SetControlRotation(Rotation);
 }
