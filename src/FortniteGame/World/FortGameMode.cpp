@@ -17,8 +17,7 @@ bool StartListen(AFortGameMode* GameMode)
         GameMode->GameState->bReplicates = true;
         GameMode->GameState->bAlwaysRelevant = true;
         if (GameMode->GameState->RemoteRole == 0)
-            GameMode->GameState->RemoteRole = 3;
-        GameMode->GameState->bNetStartup = true;
+            GameMode->GameState->RemoteRole = 1; // ROLE_SimulatedProxy
         GameMode->GameState->NetDormancy = 0;
     }
 
@@ -144,6 +143,26 @@ namespace
     }
 }
 
+void AFortGameMode::FinishLoading(AFortPlayerControllerAthena* PC)
+{
+    auto It = JoinTimes.find(PC);
+    if (It == JoinTimes.end())
+        return;
+
+    if (UGameplayStatics::GetTimeSeconds(UWorld::GetWorld()) - It->second < 2.0)
+        return;
+
+    JoinTimes.erase(It);
+
+    if (PC->HasbHasServerFinishedLoading() && !PC->bHasServerFinishedLoading)
+    {
+        PC->bHasServerFinishedLoading = true;
+        PC->OnRep_bHasServerFinishedLoading();
+        PC->ForceNetUpdate();
+        printf("Set bHasServerFinishedLoading for %p\n", (void*)PC);
+    }
+}
+
 void AFortGameMode::Hook()
 {
     Hooking::HookExec(GetDefaultObj()->GetFunction("ReadyToStartMatch"), (void*)&ReadyToStartMatch_Detour, ReadyToStartMatch_Original);
@@ -202,8 +221,7 @@ void AFortGameMode::ReadyToStartMatch_Detour(UObject* Context, FFrame& Stack, bo
             GS->bReplicates = true;
             GS->bAlwaysRelevant = true;
             if (GS->RemoteRole == 0)
-                GS->RemoteRole = 3; // ROLE_SimulatedProxy
-            GS->bNetStartup = true;
+                GS->RemoteRole = 1; // ROLE_SimulatedProxy
             GS->NetDormancy = 0; // DORM_Awake
             if (GS->HasbPlaylistDataIsLoaded())
                 GS->bPlaylistDataIsLoaded = true;
@@ -246,40 +264,6 @@ void AFortGameMode::ReadyToStartMatch_Detour(UObject* Context, FFrame& Stack, bo
         printf("World is ready\n");
     }
 
-    if (Self->bWorldIsReady && Self->GameState)
-    {
-        auto NowWorld = UWorld::GetWorld();
-        double Now = NowWorld ? UGameplayStatics::GetTimeSeconds(NowWorld) : 0.0;
-        bool bAnyHeld = false;
-        for (auto It = JoinTimes.begin(); It != JoinTimes.end(); )
-        {
-            auto PC = It->first;
-            if (!PC)
-            {
-                It = JoinTimes.erase(It);
-                continue;
-            }
-            if (PC->HasbHasServerFinishedLoading() && !PC->bHasServerFinishedLoading)
-            {
-                if (Now - It->second >= 2.0)
-                {
-                    PC->bHasServerFinishedLoading = true;
-                    printf("Set bHasServerFinishedLoading for %p\n", (void*)PC);
-                    if (auto Fn = PC->GetFunction("OnRep_bHasServerFinishedLoading"))
-                        PC->ProcessEvent(Fn, nullptr);
-                    PC->ForceNetUpdate();
-                }
-                else
-                {
-                    bAnyHeld = true;
-                }
-            }
-            ++It;
-        }
-        if (bAnyHeld)
-            Self->GameState->ForceNetUpdate();
-    }
-
     if (VersionInfo.EngineVersion >= 4.24 && Self->IsA(AFortGameModeAthena::StaticClass()))
     {
         int ReadyPlayers = 0;
@@ -305,6 +289,9 @@ void AFortGameMode::ReadyToStartMatch_Detour(UObject* Context, FFrame& Stack, bo
         static FName WaitingToStart = FName(L"WaitingToStart");
         *Ret = Self->HasbWorldIsReady() && Self->bWorldIsReady &&
                Self->MatchState == WaitingToStart && !bInSpawningStartup && ReadyPlayers >= (Self->HasWarmupRequiredPlayerCount() ? Self->WarmupRequiredPlayerCount : 1);
+
+        if (*Ret)
+            printf("Starting match, %d player(s) ready\n", ReadyPlayers);
     }
     else
         *Ret = CallReadyToStartMatch(Self, Stack);
@@ -345,7 +332,8 @@ void AFortGameMode::SpawnDefaultPawnFor_Detour(UObject* Context, FFrame& Stack, 
 
     AFortPlayerPawnAthena* Pawn = (AFortPlayerPawnAthena*)UWorld::SpawnActor(GameMode->GetDefaultPawnClassForController(NewPlayer), StartSpot->GetTransform(), NewPlayer, 3);
 
-    while (!Pawn)
+    // Retry on other player starts, but never loop forever: that freezes the server
+    for (int i = 0; i < 20 && !Pawn; i++)
     {
         auto PlayerStart = GameMode->ChoosePlayerStart(NewPlayer);
         if (!PlayerStart)
@@ -354,6 +342,7 @@ void AFortGameMode::SpawnDefaultPawnFor_Detour(UObject* Context, FFrame& Stack, 
         Pawn = (AFortPlayerPawnAthena*)UWorld::SpawnActor(GameMode->GetDefaultPawnClassForController(NewPlayer), PlayerStart->GetTransform(), NewPlayer, 3);
     }
 
+    printf(Pawn ? "Spawned a pawn\n" : "Could not spawn a pawn\n");
     *Ret = Pawn;
 }
 
@@ -367,6 +356,8 @@ void AFortGameMode::HandleStartingNewPlayer_Detour(UObject* Context, FFrame& Sta
     auto GameMode = (AFortGameMode*)Context;
     if (!NewPlayer)
         return;
+
+    printf("Player joining\n");
 
     static int16 WorldPlayerId = 0;
     auto PlayerState = NewPlayer->PlayerState;
@@ -391,10 +382,11 @@ void AFortGameMode::HandleStartingNewPlayer_Detour(UObject* Context, FFrame& Sta
             Member->TeamIndex = PlayerState->TeamIndex;
             Member->SquadId = PlayerState->SquadId;
 
+            // FUniqueNetIdRepl has no members here, so "=" would copy nothing
             if (PlayerState->HasUniqueID())
-                Member->MemberUniqueId = PlayerState->UniqueID;
+                memcpy(&Member->MemberUniqueId, &PlayerState->UniqueID, FUniqueNetIdRepl::Size());
             else if (PlayerState->HasUniqueId())
-                Member->MemberUniqueId = PlayerState->UniqueId;
+                memcpy(&Member->MemberUniqueId, &PlayerState->UniqueId, FUniqueNetIdRepl::Size());
 
             auto& NewMember = GameState->GameMemberInfoArray.Members.Add(*Member, FGameMemberInfo::Size());
             GameState->GameMemberInfoArray.MarkItemDirty(NewMember);
@@ -421,7 +413,7 @@ void AFortGameMode::HandleStartingNewPlayer_Detour(UObject* Context, FFrame& Sta
         PlayerState->bReplicates = true;
         PlayerState->bAlwaysRelevant = true;
         if (PlayerState->RemoteRole == 0)
-            PlayerState->RemoteRole = 3;
+            PlayerState->RemoteRole = 1; // ROLE_SimulatedProxy
         PlayerState->NetDormancy = 0;
         PlayerState->ForceNetUpdate();
     }
@@ -438,7 +430,7 @@ void AFortGameMode::HandleStartingNewPlayer_Detour(UObject* Context, FFrame& Sta
     NewPlayer->bReplicates = true;
     NewPlayer->bAlwaysRelevant = true;
     if (NewPlayer->RemoteRole == 0)
-        NewPlayer->RemoteRole = 3;
+        NewPlayer->RemoteRole = 2; // ROLE_AutonomousProxy
     NewPlayer->NetDormancy = 0;
     NewPlayer->ForceNetUpdate();
 
@@ -459,9 +451,6 @@ void AFortGameMode::HandleStartingNewPlayer_Detour(UObject* Context, FFrame& Sta
             }
         }
     }
-
-    if (NewPlayer->HasbReadyToStartMatch())
-        NewPlayer->bReadyToStartMatch = true;
 
     auto Native = Stack.GetCurrentNativeFunction();
     Native->ExecFunction = (void*)HandleStartingNewPlayer_Original;

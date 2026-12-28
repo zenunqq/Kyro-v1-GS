@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "../Public/Offsets.h"
+#include "../../../FortniteGame/Player/Player.h"
 
 namespace
 {
@@ -1104,4 +1105,625 @@ void FindNullsAndRetTrues()
         if (Scan.IsValid())
             RetTrueFuncs.push_back(Scan.RelativeOffset(3).Get());
     }
+}
+
+// Replication finders below are copied from Erbium by plooshi (GPL-3.0):
+// https://github.com/plooshi/Erbium/blob/80b0e11/Erbium/Erbium/Private/Finders.cpp
+
+uint64_t FindServerReplicateActors()
+{
+    static uint64_t ServerReplicateActors = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        int ServerReplicateActorsVft = 0;
+        switch ((int)floor(VersionInfo.FortniteVersion))
+        {
+        case 3:
+            if (VersionInfo.FortniteVersion >= 3.4)
+                ServerReplicateActorsVft = 0x53;
+            break;
+        case 4:
+            ServerReplicateActorsVft = 0x53;
+            break;
+        case 5:
+            ServerReplicateActorsVft = 0x54;
+            break;
+        case 6:
+            ServerReplicateActorsVft = 0x56;
+            break;
+        case 10:
+        case 9:
+        case 8:
+        case 7:
+            if (VersionInfo.FortniteVersion >= 7.40 && VersionInfo.FortniteVersion <= 8.40 && VersionInfo.FortniteVersion != 8.30)
+                ServerReplicateActorsVft = 0x57;
+            else
+                ServerReplicateActorsVft = 0x56;
+            break;
+        case 11:
+            if (VersionInfo.FortniteVersion >= 11 && VersionInfo.FortniteVersion <= 11.10)
+                ServerReplicateActorsVft = 0x57;
+            else if (VersionInfo.FortniteVersion == 11.30 || VersionInfo.FortniteVersion == 11.31)
+                ServerReplicateActorsVft = 0x59;
+            else
+                ServerReplicateActorsVft = 0x5a;
+            break;
+        case 12:
+        case 13:
+            ServerReplicateActorsVft = 0x5d;
+            break;
+        case 18:
+        case 17:
+        case 16:
+        case 15:
+        case 14:
+            if (VersionInfo.FortniteVersion <= 15.2)
+                ServerReplicateActorsVft = 0x5e;
+            else
+                ServerReplicateActorsVft = 0x5f;
+            break;
+        case 19:
+            if (VersionInfo.FortniteVersion >= 19.2)
+                ServerReplicateActorsVft = 0x65;
+            else
+                ServerReplicateActorsVft = 0x66;
+            break;
+        }
+        if (ServerReplicateActorsVft)
+        {
+            ServerReplicateActors = uint64_t(DefaultObjImpl("FortReplicationGraph")->Vft[ServerReplicateActorsVft]);
+        }
+    }
+    return ServerReplicateActors;
+}
+
+uint64_t FindSendClientAdjustment()
+{
+    static uint64_t SendClientAdjustment = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        if (VersionInfo.EngineVersion >= 5.4)
+        {
+            SendClientAdjustment = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8B F9 E8 ? ? ? ? 48 8B D8 48 85 C0 74 ? 80 78").Get();
+
+            if (!SendClientAdjustment)
+                SendClientAdjustment = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 8B 91 ? ? ? ? 48 8B D9 83 FA").Get();
+        }
+        else if (VersionInfo.FortniteVersion >= 25.00)
+        {
+            SendClientAdjustment = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8B D9 E8 ? ? ? ? 80 B8 ? ? ? ? ? 75 ? 8B 93").Get();
+
+            if (!SendClientAdjustment)
+                SendClientAdjustment = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 83 3D ? ? ? ? ? 48 8B D9 75").Get();
+        }
+        else if (VersionInfo.FortniteVersion >= 23.00)
+        {
+            SendClientAdjustment = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 83 3D ? ? ? ? ? 48 8B D9 75").Get();
+
+            if (!SendClientAdjustment)
+                SendClientAdjustment = Memcury::Scanner::FindPattern("48 8B C4 48 89 58 ? 48 89 68 ? 48 89 70 ? 48 89 78 ? 41 56 48 83 EC ? 83 3D ? ? ? ? ? 48 8B F1").Get();
+        }
+        else if (VersionInfo.FortniteVersion >= 20.00)
+            SendClientAdjustment = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 8B 91 ? ? ? ? 48 8B D9 83 FA").Get();
+        else
+            SendClientAdjustment = Memcury::Scanner::FindPattern("40 53 48 83 EC 20 48 8B 99 ? ? ? ? 48 39 99 ? ? ? ? 74 0A 48 83 B9", false).Get();
+    }
+
+    return SendClientAdjustment;
+}
+
+uint64 FindUpdateIrisReplicationViews()
+{
+    static uint64_t UpdateIrisReplicationViews = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        UpdateIrisReplicationViews = Memcury::Scanner::FindPattern("48 8B C4 48 89 58 ? 48 89 70 ? 48 89 78 ? 55 41 54 41 55 41 56 41 57 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 48 8B "
+                                                                   "05 ? ? ? ? 48 33 C4 48 89 85 ? ? ? ? 4C 8B F1 E8 ? ? ? ? BB")
+                                         .Get();
+
+        if (!UpdateIrisReplicationViews)
+            UpdateIrisReplicationViews =
+                Memcury::Scanner::FindPattern("48 8B C4 48 89 58 ? 48 89 70 ? 48 89 78 ? 55 41 54 41 55 41 56 41 57 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 ? ? ? ? 0F 10 0D").Get();
+
+        if (!UpdateIrisReplicationViews)
+            UpdateIrisReplicationViews = Memcury::Scanner::FindPattern("48 8B C4 48 89 58 ? 48 89 70 ? 48 89 78 ? 55 41 54 41 55 41 56 41 57 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 0F "
+                                                                       "29 70 ? 0F 29 78 ? 48 8B 05 ? ? ? ? 48 33 C4 48 89 85 ? ? ? ? 45 33 FF")
+                                             .Get();
+    }
+
+    return UpdateIrisReplicationViews;
+}
+
+uint64 FindPreSendUpdate()
+{
+    static uint64_t PreSendUpdate = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto sRef = Memcury::Scanner::FindStringRef("ReplicationSystem_PreSendUpdate");
+        if (sRef.IsValid())
+            return PreSendUpdate = sRef.ScanFor({ 0x48, 0x89, 0x5C }, false).Get();
+
+        PreSendUpdate = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 8B 02 48 8B F9 4C 8B 41").Get();
+
+        if (!PreSendUpdate)
+            PreSendUpdate = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 55 48 8B EC 48 83 EC ? 8B 02 48 8B F9").Get();
+
+        if (!PreSendUpdate)
+            PreSendUpdate = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8B 71 ? 0F 57 C0").Get();
+
+        if (!PreSendUpdate)
+            PreSendUpdate = Memcury::Scanner::FindPattern("4C 8B DC 49 89 4B ? 55").Get();
+    }
+
+    return PreSendUpdate;
+}
+
+uint64 FindCreateChannel()
+{
+    static uint64_t CreateChannel = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        if (VersionInfo.FortniteVersion <= 3.3)
+            return CreateChannel = Memcury::Scanner::FindPattern("40 56 57 41 54 41 55 41 57 48 83 EC 60 48 8B 01 41 8B F9 45 0F B6 E0").Get();
+        else if (VersionInfo.FortniteVersion >= 20)
+        {
+            auto sRef = Memcury::Scanner::FindStringRef(L"STAT_NetConnection_CreateChannelByName").Get();
+
+            if (!sRef)
+                return CreateChannel = 0;
+
+            for (int i = 0; i < 2000; i++)
+            {
+                if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x89 && *(uint8_t*)(sRef - i + 2) == 0x5c)
+                    return CreateChannel = sRef - i;
+                else if (*(uint8_t*)(sRef - i) == 0x40 && *(uint8_t*)(sRef - i + 1) == 0x55)
+                    return CreateChannel = sRef - i;
+            }
+        }
+    }
+
+    return CreateChannel;
+}
+
+uint64 FindSetChannelActor()
+{
+    static uint64_t SetChannelActor = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        if (VersionInfo.EngineVersion == 4.16)
+            return SetChannelActor = Memcury::Scanner::FindPattern("4C 8B DC 55 53 57 41 54 49 8D AB ? ? ? ? 48 81 EC ? ? ? ? 45 33").Get();
+        else if (VersionInfo.FortniteVersion == 3.3)
+            return SetChannelActor = Memcury::Scanner::FindPattern("48 8B C4 55 53 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 48 89 70 10 48 8B D9 48 89 78 18 48 8D 35").Get();
+        else if (VersionInfo.EngineVersion >= 4.19 && VersionInfo.FortniteVersion < 3.3)
+        {
+            SetChannelActor = Memcury::Scanner::FindPattern("48 8B C4 55 53 57 41 54 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 45 33 E4 48 89 70", false).Get();
+
+            if (!SetChannelActor)
+                return SetChannelActor = Memcury::Scanner::FindPattern("48 8B C4 55 53 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 48 89 70 E8 48 8B D9").Get();
+        }
+        else if (std::floor(VersionInfo.FortniteVersion) == 20)
+            return SetChannelActor = Memcury::Scanner::FindPattern("40 55 53 56 57 41 54 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 45 33 E4 48 8D 3D ? ? ? ? 44 89 A5").Get();
+        else if (VersionInfo.FortniteVersion >= 27)
+            return SetChannelActor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 55 57 41 54 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 45 33 FF 48 8D 35").Get();
+        else if (VersionInfo.FortniteVersion >= 21)
+        {
+            SetChannelActor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 33 FF 4C 8D 35 ? ? ? ? 89 BD").Get();
+
+            if (!SetChannelActor)
+                SetChannelActor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 55 56 57 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 45 33 F6").Get();
+
+            if (!SetChannelActor)
+                SetChannelActor = Memcury::Scanner::FindPattern("48 8B C4 48 89 58 10 48 89 70 18 48 89 78 20 55 41 54 41 55 41 56 41 57 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 45 33 "
+                                                                "ED 48 8D 35 ? ? ? ? 44 89 AD ? ? ? ? 48 8B D9 48 8B 41 28 45 8B E0 48 8B FA 45 8B")
+                                      .Get();
+
+            if (!SetChannelActor)
+                SetChannelActor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 33 F6 4C 8D 3D").Get();
+
+            if (!SetChannelActor)
+                SetChannelActor = Memcury::Scanner::FindPattern("40 55 53 56 57 41 55 41 56 41 57 48 8D AC ? ? ? ? ? 48 81 EC ? ? ? ? 45 33 F6 48 8D 3D").Get();
+
+            if (!SetChannelActor)
+                SetChannelActor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 55 57 41 54 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 45 33 FF").Get();
+        }
+    }
+
+    return SetChannelActor;
+}
+
+uint64 FindReplicateActor()
+{
+    static uint64_t ReplicateActor = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        if (VersionInfo.EngineVersion == 4.16)
+            return ReplicateActor = Memcury::Scanner::FindPattern("40 55 53 57 41 56 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8D 59 68 4C 8B F1 48 8B").Get();
+        else if (VersionInfo.FortniteVersion == 3.3)
+            return ReplicateActor = Memcury::Scanner::FindPattern("48 8B C4 55 53 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 0F 29 70 A8 0F 29 78 98 48 89 70 E8 4C").Get();
+        else if (VersionInfo.EngineVersion >= 4.19 && VersionInfo.FortniteVersion <= 3.2)
+        {
+            ReplicateActor = Memcury::Scanner::FindPattern("40 55 56 57 41 54 41 55 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 4C", false).Get();
+
+            if (!ReplicateActor)
+                ReplicateActor = Memcury::Scanner::FindPattern("40 55 56 41 54 41 55 41 56 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 4C 8B E9 48 8B 49 68 48").Get();
+        }
+        else if (VersionInfo.FortniteVersion >= 20)
+        {
+            auto sRef = Memcury::Scanner::FindStringRef(L"STAT_NetReplicateActorTime").Get();
+
+            for (int i = 0; i < 2000; i++)
+            {
+                if (*(uint8_t*)(sRef - i) == 0x40 && *(uint8_t*)(sRef - i + 1) == 0x55)
+                    return ReplicateActor = sRef - i;
+                else if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x8B && *(uint8_t*)(sRef - i + 2) == 0xC4)
+                    return ReplicateActor = sRef - i;
+            }
+        }
+    }
+
+    return ReplicateActor;
+}
+
+int32_t FindIsNetRelevantForVft()
+{
+    static int32_t IsNetRelevantForIdx = -1;
+
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto sRef = Memcury::Scanner::FindStringRef(L"Actor %s / %s has no root component in AActor::IsNetRelevantFor. (Make bAlwaysRelevant=true?)", false, 0, VersionInfo.FortniteVersion >= 19).Get();
+
+        uintptr_t IsNetRelevantFor = 0;
+        for (int i = 0; i < 2048; i++)
+        {
+            auto Ptr = (uint8_t*)(sRef - i);
+
+            if (*Ptr == 0x48 && *(Ptr + 1) == 0x8b && *(Ptr + 2) == 0xc4)
+            {
+                IsNetRelevantFor = uint64_t(Ptr);
+                break;
+            }
+            else if (*Ptr == 0x48 && *(Ptr + 1) == 0x89 && *(Ptr + 2) == 0x5c)
+            {
+                IsNetRelevantFor = uint64_t(Ptr);
+                break;
+            }
+            else if (*Ptr == 0x40 && *(Ptr + 1) == 0x55)
+            {
+                IsNetRelevantFor = uint64_t(Ptr);
+                break;
+            }
+        }
+
+        if (!IsNetRelevantFor)
+            return 0;
+
+        auto ActorVft = AActor::GetDefaultObj()->Vft;
+
+        for (int i = 0; i < 500; i++)
+        {
+            if (ActorVft[i] == (void*)IsNetRelevantFor)
+            {
+                return IsNetRelevantForIdx = i;
+            }
+        }
+        return IsNetRelevantForIdx = 0;
+    }
+
+    return IsNetRelevantForIdx;
+}
+
+uint64_t FindCallPreReplication()
+{
+    static uint64_t CallPreReplication = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        if (VersionInfo.EngineVersion == 4.16)
+            return CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 8B C4 55 57 41 57 48 8D 68 A1 48 81 EC").Get();
+        else if (VersionInfo.EngineVersion == 4.19)
+            return CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 8B C4 55 57 41 54 48 8D 68 A1 48 81 EC ? ? ? ? 48 89 58 08 4C").Get();
+        else if (VersionInfo.FortniteVersion >= 2.5 && VersionInfo.FortniteVersion <= 3.3)
+            return CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 56 41 56 48 83 EC 38 4C 8B F2").Get();
+        else if (std::floor(VersionInfo.FortniteVersion) == 20)
+        {
+            CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 56 41 57 48 83 EC 40 F6 41 58 30 48 8B EA 48 8B D9 40 B6 01").Get();
+
+            if (!CallPreReplication)
+                CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 56 41 57 48 83 EC 40 F6 41 58 30 48 8B EA 48 8B D9 75").Get();
+        }
+        else if (VersionInfo.FortniteVersion <= 22.20)
+        {
+            CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 56 41 57 48 83 EC 40 F6 41 58 30 4C 8B F2").Get();
+
+            if (!CallPreReplication)
+                CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 56 41 57 48 83 EC ? F6 41").Get();
+
+            if (!CallPreReplication)
+                CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 55 41 54 41 55 41 56 41 57 48 8B EC 48 83 EC ? F6 41").Get();
+        }
+        else if (VersionInfo.FortniteVersion <= 22.30)
+            return CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 8B C4 48 89 58 ? 48 89 70 ? 48 89 78 ? 4C 89 60 ? 55 41 56 41 57 48 8B EC 48 83 EC ? F6 41 ? ? 4C 8B FA 48 8B").Get();
+        else if (VersionInfo.FortniteVersion >= 22.40)
+            return CallPreReplication = Memcury::Scanner::FindPattern("48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 55 41 56 41 57 48 8B EC 48 83 EC ? F6 41").Get();
+    }
+
+    return CallPreReplication;
+}
+
+uint64 FindCloseActorChannel()
+{
+    static uint64_t CloseActorChannel = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto sRef = Memcury::Scanner::FindStringRef(L"UActorChannel::Close: ChIndex: %d, Actor: %s", false, 0, VersionInfo.FortniteVersion >= 19).Get();
+
+        if (!sRef)
+            sRef = Memcury::Scanner::FindStringRef(L"UActorChannel::Close: ChIndex: %d, Actor: %s, Reason: %s", false, 0, VersionInfo.FortniteVersion >= 19).Get();
+
+        if (!sRef)
+            return 0;
+
+        for (int i = 0; i < 2000; i++)
+        {
+            if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x89 && *(uint8_t*)(sRef - i + 2) == 0x5C)
+                return CloseActorChannel = sRef - i;
+            else if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x8B && *(uint8_t*)(sRef - i + 2) == 0xC4)
+                return CloseActorChannel = sRef - i;
+            else if (*(uint8_t*)(sRef - i) == 0x40 && *(uint8_t*)(sRef - i + 1) == 0x55)
+                return CloseActorChannel = sRef - i;
+        }
+    }
+
+    return CloseActorChannel;
+}
+
+uint64 FindStartBecomingDormant()
+{
+    static uint64_t StartBecomingDormant = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto sRef = Memcury::Scanner::FindStringRef(L"StartBecomingDormant: %s", false, 0, VersionInfo.FortniteVersion >= 19).Get();
+
+        if (!sRef)
+            return 0;
+
+        for (int i = 0; i < 2000; i++)
+        {
+            if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x89 && *(uint8_t*)(sRef - i + 2) == 0x5C)
+                return StartBecomingDormant = sRef - i;
+            else if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x8B && *(uint8_t*)(sRef - i + 2) == 0xC4)
+                return StartBecomingDormant = sRef - i;
+        }
+    }
+
+    return StartBecomingDormant;
+}
+
+uint64 FindClientHasInitializedLevelFor()
+{
+    static uint64_t ClientHasInitializedLevelFor = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        ClientHasInitializedLevelFor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC 20 48 8B 5A 20 48 8B F1 4C 8B C3 48 8D", false).Get();
+
+        if (!ClientHasInitializedLevelFor)
+            ClientHasInitializedLevelFor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC 20 48 8B 5A 20 48 8B F1 4C 8B C3", false).Get();
+
+        if (!ClientHasInitializedLevelFor)
+            ClientHasInitializedLevelFor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC 20 48 8B F9 48 85 D2 74 35 48").Get();
+
+        if (!ClientHasInitializedLevelFor)
+            ClientHasInitializedLevelFor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 57 48 83 EC 20 48 8B DA 48 8B F9 E8 ? ? ? ? 48 8B D0 48 8B CB E8 ? ? ? ? 48 8B C8").Get();
+
+        if (!ClientHasInitializedLevelFor)
+            ClientHasInitializedLevelFor = Memcury::Scanner::FindPattern("40 53 48 83 EC ? 48 8B D9 48 8B CA E8 ? ? ? ? 48 8B C8 E8 ? ? ? ? 4C 8D 9B").Get();
+
+        if (!ClientHasInitializedLevelFor)
+            ClientHasInitializedLevelFor = Memcury::Scanner::FindPattern("48 89 5C 24 ? 57 48 83 EC 20 8B 81 ? ? ? ? 48 8B F9 48 8B 5A ? 3B 81").Get();
+    }
+
+    return ClientHasInitializedLevelFor;
+}
+
+uint64 FindSetChannelActorForDestroy()
+{
+    static uint64_t SetChannelActorForDestroy = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto sRef = Memcury::Scanner::FindStringRef(L"SetChannelActorForDestroy: Channel %d. NetGUID <%s> Path: %s. Bits: %d", false, 0, VersionInfo.FortniteVersion >= 19, true).Get();
+
+        if (!sRef)
+            return SetChannelActorForDestroy = 0;
+
+        for (int i = 0; i < 2000; i++)
+        {
+            if (*(uint8_t*)(sRef - i) == 0x40 && *(uint8_t*)(sRef - i + 1) == 0x55)
+                return SetChannelActorForDestroy = sRef - i;
+        }
+    }
+
+    return SetChannelActorForDestroy;
+}
+
+uint64 FindSendDestructionInfo()
+{
+    static uint64_t SendDestructionInfo = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto sRef = Memcury::Scanner::FindStringRef(L"STAT_NetSendDestructionInfo").Get();
+
+        if (!sRef)
+            return SendDestructionInfo = 0;
+
+        for (int i = 0; i < 2000; i++)
+        {
+            if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x8B && *(uint8_t*)(sRef - i + 2) == 0xC4)
+                return SendDestructionInfo = sRef - i;
+
+            if (*(uint8_t*)(sRef - i) == 0x48 && *(uint8_t*)(sRef - i + 1) == 0x89 && *(uint8_t*)(sRef - i + 2) == 0x4c)
+            {
+                if (*(uint8_t*)(sRef - i - 5) == 0x48 && *(uint8_t*)(sRef - i - 4) == 0x89 && *(uint8_t*)(sRef - i - 3) == 0x5c)
+                    i += 5;
+
+                return SendDestructionInfo = sRef - i;
+            }
+        }
+    }
+
+    return SendDestructionInfo;
+}
+
+uint64_t FindIsNetReady()
+{
+    static uint64_t IsNetReady = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto IsNetReady_ = Memcury::Scanner::FindPattern("84 D2 74 ? 8B 81 ? ? ? ? F7 D8");
+
+        if (VersionInfo.FortniteVersion >= 20 && IsNetReady_.Get())
+        {
+            for (int i = 0; i < 0x30; i++)
+            {
+                if (*(uint8_t*)(IsNetReady_.Get() - i) == 0x48 && *(uint8_t*)(IsNetReady_.Get() - i + 1) == 0x83 && *(uint8_t*)(IsNetReady_.Get() - i + 2) == 0xEC)
+                    return IsNetReady = IsNetReady_.Get() - i;
+            }
+            return IsNetReady = IsNetReady_.Get();
+        }
+        else
+            IsNetReady = IsNetReady_.Get();
+    }
+
+    return IsNetReady;
+}
+
+uint64 FindFlushDormancy()
+{
+    static uint64_t FlushDormancy = 0;
+    static bool bInitialized = false;
+
+    if (!bInitialized)
+    {
+        bInitialized = true;
+
+        auto sRef = Memcury::Scanner::FindStringRef(L"FlushDormancy: %s. Connection: %s", false, 0, VersionInfo.FortniteVersion >= 19).Get();
+
+        if (!sRef)
+            return 0;
+
+        for (int i = 0; i < 2000; i++)
+        {
+            if (*(uint8_t*)(sRef - i) == 0x40 && *(uint8_t*)(sRef - i + 1) == 0x55)
+                return FlushDormancy = sRef - i;
+            else if (*(uint8_t*)(sRef - i) == 0x4C && *(uint8_t*)(sRef - i + 1) == 0x8B && *(uint8_t*)(sRef - i + 2) == 0xDC)
+                return FlushDormancy = sRef - i;
+        }
+    }
+
+    return FlushDormancy;
+}
+
+uint64_t FindGetPlayerViewPoint()
+{
+    uint64 ftspAddr = 0;
+
+    auto ftspRef = Memcury::Scanner::FindStringRef(L"%s failed to spawn a pawn", true, 0, VersionInfo.FortniteVersion >= 19).Get();
+
+    if (!ftspRef)
+        return 0;
+
+    for (int i = 0; i < 1000; i++)
+    {
+        if (*(uint8_t*)(ftspRef - i) == 0x40 && *(uint8_t*)(ftspRef - i + 1) == 0x53)
+        {
+            ftspAddr = ftspRef - i;
+            break;
+        }
+        else if (*(uint8_t*)(ftspRef - i) == 0x48 && *(uint8_t*)(ftspRef - i + 1) == 0x89 && *(uint8_t*)(ftspRef - i + 2) == 0x5C)
+        {
+            ftspAddr = ftspRef - i;
+            break;
+        }
+    }
+
+    if (!ftspAddr)
+        return 0;
+
+    auto PCVft = AFortPlayerControllerAthena::GetDefaultObj()->Vft;
+    int ftspIdx = 0;
+
+    for (int i = 0; i < 0x1000; i++)
+    {
+        if (PCVft[i] == (void*)ftspAddr)
+        {
+            ftspIdx = i;
+            break;
+        }
+    }
+
+    if (ftspIdx == 0)
+        return 0;
+
+    if (VersionInfo.FortniteVersion >= 20 && *(uint8_t*)(PCVft[ftspIdx - 1]) == 0xE9)
+        return Memcury::Scanner(PCVft[ftspIdx - 1]).RelativeOffset(1).Get();
+
+    return __int64(PCVft[ftspIdx - 1]);
 }

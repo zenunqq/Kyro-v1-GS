@@ -110,6 +110,9 @@ public:
     using PickTeam_t = uint8_t (*)(AFortGameMode*, uint8_t, AFortPlayerControllerAthena*);
     using StartAircraftPhase_t = bool (*)(AFortGameMode*, char);
 
+    // Called every server tick for each connected player
+    static void FinishLoading(AFortPlayerControllerAthena*);
+
     static inline void (*ReadyToStartMatch_Original)(UObject*, FFrame&, bool*) = nullptr;
     static void ReadyToStartMatch_Detour(UObject*, FFrame&, bool*);
 

@@ -8,6 +8,7 @@ void AFortPlayerControllerAthena::PostLoadHook()
 
     Hooking::HookExec(Defaults->GetFunction("ServerAcknowledgePossession"), (void*)&AcknowledgePossession, AcknowledgePossession_Original);
     Hooking::HookExec(Defaults->GetFunction("ServerAttemptAircraftJump"), (void*)&AttemptAircraftJump, AttemptAircraftJump_Prev);
+    Hooking::Hook(FindGetPlayerViewPoint(), (void*)&GetPlayerViewPoint, GetPlayerViewPoint_Prev);
 }
 
 void AFortPlayerControllerAthena::AcknowledgePossession(UObject* Context, FFrame& Stack)
@@ -64,4 +65,16 @@ void AFortPlayerControllerAthena::AttemptAircraftJump(UObject* Context, FFrame& 
 
     GameMode->RestartPlayer(PlayerController);
     PlayerController->SetControlRotation(Rotation);
+}
+
+// The server has no real camera, so use whatever the player is looking through
+void AFortPlayerControllerAthena::GetPlayerViewPoint(AFortPlayerControllerAthena* PlayerController, FVector& Loc, FRotator& Rot)
+{
+    if (auto ViewTarget = PlayerController->GetViewTarget())
+    {
+        ViewTarget->GetActorEyesViewPoint(&Loc, &Rot);
+        return;
+    }
+
+    GetPlayerViewPoint_Prev(PlayerController, Loc, Rot);
 }

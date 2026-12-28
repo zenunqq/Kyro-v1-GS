@@ -35,21 +35,63 @@ namespace
             Hooking::Patch<uint8_t>(SessionPatch, 0x85);
     }
 
+    void RunCommand(const wchar_t* Command)
+    {
+        UKismetSystemLibrary::ExecuteConsoleCommand(UWorld::GetWorld(), FString(Command), nullptr);
+    }
+
+    // The server has to use the same network settings the client DLL uses
+    void ApplyNetSettings()
+    {
+        if (VersionInfo.EngineVersion >= 5.1)
+            RunCommand(L"net.AllowEncryption 0");
+
+        if (VersionInfo.EngineVersion >= 5.3 && Config::UseIris)
+        {
+            RunCommand(L"log LogIris None");
+            RunCommand(L"log LogIrisRpc None");
+            RunCommand(L"log LogIrisBridge None");
+
+            if (auto UseIris = FindCVar<uint32_t>(L"net.Iris.UseIrisReplication"))
+                *UseIris = true;
+            else
+                printf("net.Iris.UseIrisReplication not found\n");
+
+            if (VersionInfo.FortniteVersion >= 29)
+            {
+                // Without this, Iris filters out the inventory actor
+                auto BridgeConfig = UObjectReplicationBridgeConfig::GetDefaultObj();
+                auto FortInventoryName = FName(L"/Script/FortniteGame.FortInventory");
+
+                for (int i = 0; i < BridgeConfig->FilterConfigs.Num(); i++)
+                {
+                    auto& FilterConfig = BridgeConfig->FilterConfigs.Get(i, FObjectReplicationBridgeFilterConfig::Size());
+
+                    if (FilterConfig.ClassName == FortInventoryName)
+                    {
+                        FilterConfig.DynamicFilterName = FName(0);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     const wchar_t* PickTerrain()
     {
         const double Version = VersionInfo.FortniteVersion;
 
         if (Version >= 28.00)
-            return L"open Helios_Terrain?listen";
+            return L"open Helios_Terrain";
         if (Version >= 27.00)
-            return L"open Athena_Terrain?listen";
+            return L"open Athena_Terrain";
         if (Version >= 23.00)
-            return L"open Asteria_Terrain?listen";
+            return L"open Asteria_Terrain";
         if (Version >= 19.00)
-            return L"open Artemis_Terrain?listen";
+            return L"open Artemis_Terrain";
         if (Version >= 11.00)
-            return L"open Apollo_Terrain?listen";
-        return L"open Athena_Terrain?listen";
+            return L"open Apollo_Terrain";
+        return L"open Athena_Terrain";
     }
 }
 
@@ -65,6 +107,8 @@ void Main()
 
     printf("Initializing SDK...\n");
     SDK::Init();
+
+    ApplyNetSettings();
 
     printf("Finding & hooking...\n");
     ApplyPatches();

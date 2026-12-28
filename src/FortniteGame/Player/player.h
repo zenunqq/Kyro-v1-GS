@@ -59,12 +59,14 @@ public:
     DEFINE_FUNC(OnRep_bHasServerFinishedLoading, void);
 
     DEFINE_FUNC(SetControlRotation, void);
+    DEFINE_FUNC(GetViewTarget, AActor*);
     DEFINE_FUNC(UnPossess, void);
 
     static inline void (*AcknowledgePossession_Original)(UObject*, FFrame&) = nullptr;
     static void AcknowledgePossession(UObject*, FFrame&);
 
     KYRO_UHOOK(AttemptAircraftJump);
+    KYRO_HOOK(void, GetPlayerViewPoint, AFortPlayerControllerAthena*, FVector&, FRotator&);
 
     KYRO_POSTLOAD_HOOKS;
 };
