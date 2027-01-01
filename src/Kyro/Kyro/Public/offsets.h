@@ -1,70 +1,57 @@
 #pragma once
 #include "pch.h"
 
-uint64 FindGIsClient();
-uint64 FindGIsServer();
-uint64 FindGetNetMode();
-uint64 FindGetWorldContext();
-uint64 FindCreateNetDriver();
-uint64 FindCreateNetDriverWorldContext();
-uint64 FindInitListen();
-uint64 FindSetWorld();
-uint64 FindTickFlush();
-uint64 FindSendRequestNow();
-uint64 FindGetMaxTickRate();
-uint64 FindEncryptionPatch();
-uint64 FindGameSessionPatch();
-uint64 FindFinishWorldInitialization();
-uint64 FindPickTeam();
-uint64 FindStartAircraftPhase();
-uint64_t FindServerReplicateActors();
-uint64_t FindSendClientAdjustment();
-uint64 FindUpdateIrisReplicationViews();
-uint64 FindPreSendUpdate();
-uint64 FindCreateChannel();
-uint64 FindSetChannelActor();
-uint64 FindReplicateActor();
-int32_t FindIsNetRelevantForVft();
-uint64_t FindCallPreReplication();
-uint64 FindCloseActorChannel();
-uint64 FindStartBecomingDormant();
-uint64 FindClientHasInitializedLevelFor();
-uint64 FindSetChannelActorForDestroy();
-uint64 FindSendDestructionInfo();
-uint64_t FindIsNetReady();
-uint64 FindFlushDormancy();
+// Each Find returns the address of what it is named after, or 0 if this build's wasn't found
+
+// Engine
+uint64_t FindGIsClient();
+uint64_t FindGIsServer();
+uint64_t FindGetNetMode();
+uint64_t FindGetWorldContext();
+uint64_t FindCreateNetDriver();
+uint64_t FindCreateNetDriverWorldContext();
+uint64_t FindInitListen();
+uint64_t FindSetWorld();
+uint64_t FindTickFlush();
+uint64_t FindSendRequestNow();
+uint64_t FindGetMaxTickRate();
+uint64_t FindEncryptionPatch();
+
+// Match
+uint64_t FindGameSessionPatch();
+uint64_t FindFinishWorldInitialization();
+uint64_t FindPickTeam();
+uint64_t FindStartAircraftPhase();
 uint64_t FindGetPlayerViewPoint();
 
+// Replication
+uint64_t FindServerReplicateActors();
+uint64_t FindSendClientAdjustment();
+uint64_t FindUpdateIrisReplicationViews();
+uint64_t FindPreSendUpdate();
+uint64_t FindCreateChannel();
+uint64_t FindSetChannelActor();
+uint64_t FindReplicateActor();
+int32_t FindIsNetRelevantForVft(); // a vtable index rather than an address
+uint64_t FindCallPreReplication();
+uint64_t FindCloseActorChannel();
+uint64_t FindStartBecomingDormant();
+uint64_t FindClientHasInitializedLevelFor();
+uint64_t FindSetChannelActorForDestroy();
+uint64_t FindSendDestructionInfo();
+uint64_t FindIsNetReady();
+uint64_t FindFlushDormancy();
+
+// Functions to patch out, filled by FindNullsAndRetTrues
 inline std::vector<uint64_t> NullFuncs = {};
 inline std::vector<uint64_t> RetTrueFuncs = {};
 void FindNullsAndRetTrues();
 
+// Where a console variable keeps its value
+uint64_t FindCVarAddress(const wchar_t* Name);
+
 template <typename T>
 T* FindCVar(const wchar_t* Name)
 {
-    auto Ref = Memcury::Scanner::FindStringRef(Name);
-    if (!Ref.IsValid())
-        return nullptr;
-
-    uint8_t* RefPtr = (uint8_t*)Ref.Get();
-    uint8_t* Function = nullptr;
-
-    for (int i = 0; i < 2000 && !Function; i++)
-    {
-        uint8_t* P = RefPtr - i;
-        if (P[0] == 0x48 && (P[1] == 0x83 || P[1] == 0x81) && P[2] == 0xEC)
-            Function = P;
-    }
-
-    if (!Function)
-        return nullptr;
-
-    for (int i = 0; i < 2000; i++)
-    {
-        uint8_t* P = Function + i;
-        if (P[0] == 0x4C && P[1] == 0x8D && P[2] == 0x05)
-            return Memcury::Scanner(P).RelativeOffset(3).GetAs<T*>();
-    }
-
-    return nullptr;
+    return reinterpret_cast<T*>(FindCVarAddress(Name));
 }

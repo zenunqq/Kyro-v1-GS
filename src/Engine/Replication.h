@@ -4,17 +4,25 @@
 #include "../FortniteGame/Player/Player.h"
 #include <cmath>
 
-// Engine replication types, adapted from Erbium by plooshi (GPL-3.0):
-// https://github.com/plooshi/Erbium/blob/80b0e11/Erbium/Engine/Public/NetDriver.h
+// Engine types that replication reads. Layouts and names follow the game.
+// Based on Erbium by plooshi (GPL-3.0): https://github.com/plooshi/Erbium
 
+struct FURL
+{
+    USCRIPTSTRUCT_COMMON_MEMBERS(FURL);
+
+    DEFINE_STRUCT_PROP(Port, int32);
+};
+
+// Iris picks a filter for each actor class from these
 struct FObjectReplicationBridgeFilterConfig
 {
-public:
     USCRIPTSTRUCT_COMMON_MEMBERS(FObjectReplicationBridgeFilterConfig);
 
     DEFINE_STRUCT_PROP(ClassName, FName);
     DEFINE_STRUCT_PROP(DynamicFilterName, FName);
 };
+
 class UObjectReplicationBridgeConfig : public UObject
 {
 public:
@@ -23,13 +31,7 @@ public:
     DEFINE_PROP(FilterConfigs, TArray<FObjectReplicationBridgeFilterConfig>);
 };
 
-struct FURL
-{
-public:
-    USCRIPTSTRUCT_COMMON_MEMBERS(FURL);
-    DEFINE_STRUCT_PROP(Port, int32);
-};
-
+// The link between one actor and one connection
 class UActorChannel : public UObject
 {
 public:
@@ -37,22 +39,28 @@ public:
 
     DEFINE_PROP(Actor, AActor*);
 
+    // Not reflected: it sits a little after Actor
     double& GetRelevantTime()
     {
-        static auto Offset = GetOffset("Actor") + (VersionInfo.EngineVersion >= 5.3 ? 20 : 16);
-        return *(double*)(__int64(this) + Offset);
-    }
-
-    bool IsPendingDormancy()
-    {
-        static auto BitfieldOffset = GetOffset("Connection") + 8;
-        return *(uint8_t*)(__int64(this) + BitfieldOffset) & (1 << 7);
+        static const auto Offset = GetOffset("Actor") + (VersionInfo.EngineVersion >= 5.3 ? 20 : 16);
+        return *reinterpret_cast<double*>(__int64(this) + Offset);
     }
 
     bool IsDormant()
     {
-        static auto BitfieldOffset = GetOffset("Connection") + 8;
-        return *(uint8_t*)(__int64(this) + BitfieldOffset) & (1 << 2);
+        return DormancyFlags() & (1 << 2);
+    }
+
+    bool IsPendingDormancy()
+    {
+        return DormancyFlags() & (1 << 7);
+    }
+
+private:
+    uint8_t DormancyFlags()
+    {
+        static const auto Offset = GetOffset("Connection") + 8;
+        return *reinterpret_cast<uint8_t*>(__int64(this) + Offset);
     }
 };
 
@@ -61,13 +69,14 @@ class UNetConnection : public UObject
 public:
     UCLASS_COMMON_MEMBERS(UNetConnection);
 
-    DEFINE_PROP(PlayerController, AFortPlayerControllerAthena*);
     DEFINE_PROP(OwningActor, AActor*);
+    DEFINE_PROP(PlayerController, AFortPlayerControllerAthena*);
     DEFINE_PROP(ViewTarget, AActor*);
-    DEFINE_PROP(Children, TArray<UNetConnection*>);
     DEFINE_PROP(OpenChannels, TArray<UActorChannel*>);
+    DEFINE_PROP(Children, TArray<UNetConnection*>); // split screen
 };
 
+// What the driver remembers about each networked actor
 struct FNetworkObjectInfo
 {
     AActor* Actor;
@@ -81,64 +90,38 @@ struct FNetworkObjectInfo
     TSet<TWeakObjectPtr<UNetConnection>> DormantConnections;
     TSet<TWeakObjectPtr<UNetConnection>> RecentlyDormantConnections;
 };
-template <class ObjectType>
-class TSharedPtr
+
+// The engine's shared pointer. We only ever read through it
+template <class T>
+struct TEngineSharedPtr
 {
-public:
-    ObjectType* Object;
+    T* Object;
     void* ReferenceController;
 
-    bool IsValid() const
-    {
-        return Object != nullptr;
-    }
-    ObjectType* Get()
+    T* Get() const
     {
         return Object;
     }
-    ObjectType* Get() const
-    {
-        return Object;
-    }
-    ObjectType& operator*()
-    {
-        return *Object;
-    }
-    const ObjectType& operator*() const
-    {
-        return *Object;
-    }
-    ObjectType* operator->()
-    {
-        return Object;
-    }
-    ObjectType* operator->() const
+
+    T* operator->() const
     {
         return Object;
     }
 };
 
-class FNetworkObjectList
+struct FNetworkObjectList
 {
-public:
-    typedef TSet<TSharedPtr<FNetworkObjectInfo>> FNetworkObjectSet;
+    using FSet = TSet<TEngineSharedPtr<FNetworkObjectInfo>>;
 
-    FNetworkObjectSet AllNetworkObjects;
-    FNetworkObjectSet ActiveNetworkObjects;
-    FNetworkObjectSet ObjectsDormantOnAllConnections;
-
+    FSet AllNetworkObjects;
+    FSet ActiveNetworkObjects;
+    FSet ObjectsDormantOnAllConnections;
     TMap<TWeakObjectPtr<UNetConnection>, int32> NumDormantObjectsPerConnection;
 };
 
+// An actor that was destroyed and that clients still have to hear about
 struct FActorDestructionInfo
 {
-public:
-    FActorDestructionInfo()
-        : Reason(0)
-        , bIgnoreDistanceCulling(false)
-    {
-    }
-
     TWeakObjectPtr<class ULevel> Level;
     TWeakObjectPtr<class UObject> ObjOuter;
     struct SDK::FVector DestroyedPosition;
@@ -146,13 +129,12 @@ public:
     class FString PathName;
     class SDK::FName StreamingLevelName;
     uint8_t Reason;
-
     bool bIgnoreDistanceCulling;
 };
 
+// A point of view that relevancy is checked from, one for each player on a connection
 struct FNetViewer
 {
-public:
     USCRIPTSTRUCT_COMMON_MEMBERS(FNetViewer);
 
     DEFINE_STRUCT_PROP(Connection, UNetConnection*);
@@ -161,34 +143,8 @@ public:
     DEFINE_STRUCT_PROP(ViewLocation, FVector);
     DEFINE_STRUCT_PROP(ViewDir, FVector);
 
-    static FNetViewer* Create(UNetConnection* Conn)
-    {
-        auto NetViewer = (FNetViewer*)calloc(1, FNetViewer::Size());
-        NetViewer->Connection = Conn;
-        NetViewer->InViewer = Conn->PlayerController ? Conn->PlayerController : Conn->OwningActor;
-        NetViewer->ViewTarget = Conn->ViewTarget;
-
-        auto ViewingController = Conn->PlayerController;
-
-        if (ViewingController)
-        {
-            FRotator ViewRotation{};
-            if (auto ViewTarget = ViewingController->GetViewTarget())
-                ViewTarget->GetActorEyesViewPoint(&NetViewer->ViewLocation, &ViewRotation);
-            constexpr auto radian = 0.017453292519943295;
-            auto UnwindedPitch = FRotator::UnwindDegrees(ViewRotation.Pitch);
-            auto UnwindedYaw = FRotator::UnwindDegrees(ViewRotation.Yaw);
-            double cosPitch = cos(UnwindedPitch * radian), sinPitch = sin(UnwindedPitch * radian), cosYaw = cos(UnwindedYaw * radian), sinYaw = sin(UnwindedYaw * radian);
-            NetViewer->ViewDir = FVector(cosPitch * cosYaw, cosPitch * sinYaw, sinPitch);
-        }
-        else
-        {
-            NetViewer->ViewLocation = {};
-            NetViewer->ViewDir = {};
-        }
-
-        return NetViewer;
-    }
+    // Allocated at the size the game uses. free() it once the tick is over
+    static FNetViewer* Make(UNetConnection* Connection);
 };
 
 class UNetDriver : public UObject
@@ -198,23 +154,27 @@ public:
 
     DEFINE_PROP(NetDriverName, FName);
     DEFINE_PROP(World, UWorld*);
+    DEFINE_PROP(WorldPackage, UObject*);
     DEFINE_PROP(ReplicationDriver, UObject*);
     DEFINE_PROP(ClientConnections, TArray<UNetConnection*>);
-    DEFINE_PROP(WorldPackage, UObject*);
     DEFINE_PROP(NetServerMaxTickRate, int32);
     DEFINE_PROP(RelevantTimeout, float);
 
-    // Only one of these three gets hooked, depending on the version
+    // Seconds on the driver's clock. Builds that don't expose Time keep it, as a double, just before bNoTimeouts
+    double GetTime()
+    {
+        static const auto TimeOffset = GetOffset("Time");
+        if (TimeOffset != -1)
+            return *reinterpret_cast<float*>(__int64(this) + TimeOffset);
+
+        static const auto HiddenOffset = GetOffset("bNoTimeouts") - 9;
+        return *reinterpret_cast<double*>(__int64(this) + HiddenOffset);
+    }
+
+    // One of these three is hooked over TickFlush, depending on the version
     KYRO_HOOK(void, TickFlush, UNetDriver*, float);
     static void TickFlushRepGraph(UNetDriver*, float);
     static void TickFlushIris(UNetDriver*, float);
-
-    double GetTime()
-    {
-        static auto TimeOff = GetOffset("Time");
-        static auto Offset = TimeOff == -1 ? GetOffset("bNoTimeouts") - 9 : TimeOff;
-        return TimeOff == -1 ? *(double*)(__int64(this) + Offset) : *(float*)(__int64(this) + Offset);
-    }
 
     KYRO_POSTLOAD_HOOKS;
 };

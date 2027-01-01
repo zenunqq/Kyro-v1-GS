@@ -2,6 +2,8 @@
 #include "Player.h"
 #include "../World/FortGameMode.h"
 
+// Parts of this file are based on Erbium by plooshi (GPL-3.0): https://github.com/plooshi/Erbium
+
 void AFortPlayerControllerAthena::PostLoadHook()
 {
     auto Defaults = GetDefaultObj();
@@ -11,70 +13,70 @@ void AFortPlayerControllerAthena::PostLoadHook()
     Hooking::Hook(FindGetPlayerViewPoint(), (void*)&GetPlayerViewPoint, GetPlayerViewPoint_Prev);
 }
 
+// Runs the base controller's version of the function, not Athena's override
 void AFortPlayerControllerAthena::AcknowledgePossession(UObject* Context, FFrame& Stack)
 {
-    auto Native = Stack.GetCurrentNativeFunction();
-    if (!Native)
+    auto Function = Stack.GetCurrentNativeFunction();
+    if (!Function)
         return;
 
-    const int Slot = (int)Native->GetVTableIndex();
+    const int Slot = (int)Function->GetVTableIndex();
     if (Slot < 0)
-    {
-        AcknowledgePossession_Original(Context, Stack);
-        return;
-    }
+        return AcknowledgePossession_Original(Context, Stack);
 
-    AActor* NewPawn = nullptr;
-    Stack.StepCompiledIn(&NewPawn);
+    AActor* Possessed = nullptr;
+    Stack.StepCompiledIn(&Possessed);
     Stack.IncrementCode();
 
-    auto Controller = (AFortPlayerControllerAthena*)Context;
-    if (!NewPawn)
+    if (!Possessed)
         return;
 
-    auto BasePossess = (void (*)(AFortPlayerControllerAthena*, AActor*))DefaultObjImpl("FortPlayerController")->Vft[Slot];
-
-    BasePossess(Controller, NewPawn);
+    using FAcknowledge = void (*)(AFortPlayerControllerAthena*, AActor*);
+    auto Base = DefaultObjImpl("FortPlayerController");
+    ((FAcknowledge)Base->Vft[Slot])((AFortPlayerControllerAthena*)Context, Possessed);
 }
 
+namespace
+{
+    // The jump request comes from the controller itself or, on newer builds, from a component on it
+    AFortPlayerControllerAthena* JumpingController(UObject* Context)
+    {
+        static auto ComponentClass = FindClass("FortControllerComponent_Aircraft");
+
+        if (ComponentClass && Context->IsA(ComponentClass))
+            return (AFortPlayerControllerAthena*)((UActorComponent*)Context)->GetOwner();
+
+        return (AFortPlayerControllerAthena*)Context;
+    }
+}
+
+// Leaving the bus: drop whatever they have and spawn them again where the bus is
 void AFortPlayerControllerAthena::AttemptAircraftJump(UObject* Context, FFrame& Stack)
 {
-    FRotator Rotation{};
-    Stack.StepCompiledIn(&Rotation);
+    FRotator Facing{};
+    Stack.StepCompiledIn(&Facing);
     Stack.IncrementCode();
 
     auto World = UWorld::GetWorld();
     auto GameMode = World ? (AFortGameMode*)World->AuthorityGameMode : nullptr;
-    if (!GameMode)
+    auto Controller = GameMode ? JumpingController(Context) : nullptr;
+    if (!Controller)
         return;
 
-    AFortPlayerControllerAthena* PlayerController = nullptr;
-    static auto AircraftComponentClass = FindClass("FortControllerComponent_Aircraft");
-    if (AircraftComponentClass && Context->IsA(AircraftComponentClass))
-        PlayerController = (AFortPlayerControllerAthena*)((UActorComponent*)Context)->GetOwner();
-    else
-        PlayerController = (AFortPlayerControllerAthena*)Context;
+    Controller->StateName = FName(L"Inactive");
+    if (auto OldPawn = Controller->Pawn)
+        Controller->UnPossess(OldPawn);
 
-    if (!PlayerController)
-        return;
-
-    PlayerController->StateName = FName(L"Inactive");
-
-    if (PlayerController->Pawn)
-        PlayerController->UnPossess(PlayerController->Pawn);
-
-    GameMode->RestartPlayer(PlayerController);
-    PlayerController->SetControlRotation(Rotation);
+    GameMode->RestartPlayer(Controller);
+    Controller->SetControlRotation(Facing);
 }
 
-// The server has no real camera, so use whatever the player is looking through
+// A server has no camera, so relevancy is judged from the eyes of the view target
 void AFortPlayerControllerAthena::GetPlayerViewPoint(AFortPlayerControllerAthena* PlayerController, FVector& Loc, FRotator& Rot)
 {
-    if (auto ViewTarget = PlayerController->GetViewTarget())
-    {
-        ViewTarget->GetActorEyesViewPoint(&Loc, &Rot);
-        return;
-    }
+    AActor* Watching = PlayerController->GetViewTarget();
+    if (!Watching)
+        return GetPlayerViewPoint_Prev(PlayerController, Loc, Rot);
 
-    GetPlayerViewPoint_Prev(PlayerController, Loc, Rot);
+    Watching->GetActorEyesViewPoint(&Loc, &Rot);
 }

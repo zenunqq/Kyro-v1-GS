@@ -6,561 +6,695 @@
 #include <cmath>
 #include <limits>
 
-// The replication code here is adapted from Erbium by plooshi (GPL-3.0):
-// https://github.com/plooshi/Erbium/blob/80b0e11/Erbium/Engine/Private/NetDriver.cpp
-// The client build never sends actors to players by itself, so TickFlush has to do it.
+// A client build never sends actors to anyone by itself, so the server does it from TickFlush.
+// Based on Erbium by plooshi (GPL-3.0): https://github.com/plooshi/Erbium
 
 namespace
 {
-uint32_t NetworkObjectListOffset = 0;
-uint32_t ReplicationFrameOffset = 0;
-uint32_t ClientWorldPackageNameOffset = 0;
-uint32_t DestroyedStartupOrDormantActorsOffset = 0;
-uint32_t DestroyedStartupOrDormantActorGUIDsOffset = 0;
-uint32_t ClientVisibleLevelNamesOffset = 0;
-
-std::unordered_map<UNetConnection*, TArray<FNetViewer*>> ViewerMap;
-
-void BuildViewerMap(UNetDriver* Driver)
-{
-    for (auto& Conn : Driver->ClientConnections)
+    // The engine's parameter block for Iris
+    enum class EReplicationSystemSendPass : unsigned
     {
-        auto Owner = Conn->OwningActor;
-        if (Owner)
+        Invalid,
+        PostTickDispatch,
+        TickFlush,
+    };
+
+    struct FSendUpdateParams
+    {
+        EReplicationSystemSendPass SendPass = EReplicationSystemSendPass::TickFlush;
+        float DeltaSeconds = 0.f;
+    };
+
+    // Engine functions, bound in PostLoadHook. Which ones get used depends on the version
+    struct FEngineCalls
+    {
+        void (*ReplicateGraph)(UObject*, float);
+        void (*UpdateIrisViews)(UNetDriver*);
+        void (*PreSendUpdate)(UObject*, FSendUpdateParams&);
+        void (*SendClientAdjustment)(AFortPlayerControllerAthena*);
+        uint64_t CreateChannel; // its signature changed in 20
+        void (*SetChannelActor)(UActorChannel*, AActor*, uint8_t);
+        int32 (*ReplicateActor)(UActorChannel*);
+        void (*CallPreReplication)(AActor*, UNetDriver*);
+        void (*CloseActorChannel)(UActorChannel*, uint8_t);
+        int32 (*StartBecomingDormant)(UActorChannel*);
+        void (*SetChannelActorForDestroy)(UActorChannel*, FActorDestructionInfo*);
+        void (*SendDestructionInfo)(UNetDriver*, UNetConnection*, FActorDestructionInfo*);
+        int32 (*IsNetReady)(UNetConnection*, bool);
+        bool (*ClientHasInitializedLevelFor)(const UNetConnection*, const UObject*);
+        void (*FlushDormancy)(UNetConnection*, AActor*);
+        void (*GetActorLocation)(AActor*, FFrame&, FVector*);
+    };
+
+    FEngineCalls Calls{};
+
+    template <typename T>
+    void Bind(T& Function, uint64_t Address)
+    {
+        Function = reinterpret_cast<T>(Address);
+    }
+
+    // Engine members that reflection doesn't list, so they are kept per version
+    struct FDriverLayout
+    {
+        uint32_t NetworkObjects, ReplicationFrame; // both in UNetDriver
+    };
+
+    struct FDestroyedLayout
+    {
+        uint32_t InDriver, InConnection; // destroyed actor map, and each client's pending GUIDs
+    };
+
+    FDriverLayout DriverMembers{};
+    FDestroyedLayout DestroyedMembers{};
+    uint32_t ClientWorldPackageName = 0; // in UNetConnection
+
+    FDriverLayout DriverLayoutForBuild()
+    {
+        const double Engine = VersionInfo.EngineVersion;
+        const double Version = VersionInfo.FortniteVersion;
+        const int Season = static_cast<int>(std::floor(Version));
+
+        if (Engine == 4.16)
+            return { 0x3f8, 0x288 };
+        if (Engine == 4.19)
+            return { 0x490, 0x2c8 };
+        if (Version >= 2.5 && Version <= 3.1)
+            return { Version == 3.1 ? 0x4F8u : 0x4F0u, 0x328 };
+        if (Version <= 3.3)
+            return { Version == 3.3 ? 0x508u : 0x500u, 0x330 };
+        if (Version >= 20.40 && Version <= 22)
+            return { 0x6b8, 0x3d8 };
+        if (Season == 20)
+            return { 0x6c8, 0x3e0 };
+        if (Season == 22)
+            return { 0x708, 0x428 };
+        if (Version >= 23 && Version < 24.30)
+            return { Version < 24 ? 0x720u : 0x730u, Version == 24.20 ? 0x438u : 0x440u };
+        if (Version >= 24.30 && Version < 28)
+            return Version < 25.11 ? FDriverLayout{ 0x738, 0x440 } : FDriverLayout{ 0x750, 0x458 };
+        if (Version >= 28)
+            return { 0x760, 0x468 };
+
+        return { 0, 0 };
+    }
+
+    uint32_t ClientWorldPackageNameForBuild()
+    {
+        const double Version = VersionInfo.FortniteVersion;
+
+        if (Version <= 1.72 && Version != 1.1 && Version != 1.11)
+            return 0x336A8;
+        if (Version == 1.8 || Version == 1.81 || Version == 1.82 || Version == 1.9)
+            return 0x33788;
+        if (Version == 1.10)
+            return 0x337A8;
+        if (Version == 1.11)
+            return 0x337B8;
+        if (Version >= 2.2 && Version <= 2.4)
+            return 0xA17A8;
+        if (Version == 2.42 || Version == 2.5)
+            return 0x17F8;
+        if (Version == 3.1)
+            return 0x1818;
+        if (Version == 3.2)
+            return 0x1820;
+        if (Version == 3.3)
+            return 0x1828;
+        if (Version > 23.20 && Version < 24)
+            return 0x17D0;
+        if (Version >= 23 && Version <= 23.20)
+            return 0x1780;
+        if (Version >= 22.10 && Version < 23)
+            return 0x1730;
+        if (Version == 22)
+            return 0x1740;
+        if (Version >= 28)
+            return 0x1828;
+        if (Version >= 25.30)
+            return 0x1820;
+        if (VersionInfo.EngineVersion == 5.2)
+            return 0x1818;
+        if (Version >= 24)
+            return 0x1820;
+        if (Version >= 21.20)
+            return 0x1708;
+        if (Version >= 20.20)
+            return 0x16b8;
+        if (Version >= 20)
+            return 0x1698;
+
+        return 0;
+    }
+
+    FDestroyedLayout DestroyedLayoutForBuild()
+    {
+        const double Version = VersionInfo.FortniteVersion;
+
+        if (Version >= 25.10)
         {
-            auto OutViewTarget = Owner;
-            if (auto Controller = Conn->PlayerController)
-                if (auto ViewTarget = Controller->GetViewTarget())
-                    OutViewTarget = ViewTarget;
+            if (Version >= 28)
+                return { 0x328, 0x14b8 };
 
-            Conn->ViewTarget = OutViewTarget;
+            return { 0x318, Version < 25.30 ? 0x14a8u : 0x14b0u };
+        }
+        if (Version >= 23)
+        {
+            const bool bEarly24 = std::floor(Version) == 24 && Version < 24.30;
+            return { bEarly24 ? 0x2f8u : 0x300u, VersionInfo.EngineVersion == 5.2 ? 0x14a8u : 0x14b0u };
+        }
+        if (Version >= 22)
+            return { 0x2e8, Version >= 22.10 ? 0x14b0u : 0x14c0u };
+        if (Version >= 20.40)
+            return { 0x2e8, 0x1488 };
+        if (Version >= 20)
+            return { 0x2f0, Version >= 20.20 ? 0x1488u : 0x1468u };
 
-            TArray<FNetViewer*> Viewers;
-            Viewers.Reserve(1 + Conn->Children.Num());
-            Viewers.Add(FNetViewer::Create(Conn));
+        return { 0, 0 };
+    }
 
-            for (auto& Child : Conn->Children)
+    bool IsStartupActor(AActor* Actor)
+    {
+        return Actor->HasbNetStartup() ? Actor->bNetStartup : false;
+    }
+
+    // Gone, on its way out, or not something clients get
+    bool NeverNeedsSending(AActor* Actor)
+    {
+        const auto ItemFlags = TUObjectArray::GetItemByIndex(Actor->Index)->Flags;
+
+        return Actor->bActorIsBeingDestroyed || (ItemFlags & ((1 << 29) | (1 << 21))) || Actor->RemoteRole == 0 ||
+               (IsStartupActor(Actor) && Actor->NetDormancy == 4);
+    }
+
+    UActorChannel* ChannelFor(UNetConnection* Connection, AActor* Actor)
+    {
+        for (auto& Channel : Connection->OpenChannels)
+            if (Channel->Class == UActorChannel::StaticClass() && Channel->Actor == Actor)
+                return Channel;
+
+        return nullptr;
+    }
+
+    // Whether the client has loaded the actor's level. Its own controller always counts
+    bool ClientCanSee(const UNetDriver* Driver, const AActor* Actor, UNetConnection* Connection)
+    {
+        if (Actor == Connection->PlayerController)
+            return true;
+
+        if (!Driver->WorldPackage)
+            return false;
+
+        if (ClientWorldPackageName)
+        {
+            const FName& Loaded = *reinterpret_cast<FName*>(__int64(Connection) + ClientWorldPackageName);
+            if (Loaded != Driver->WorldPackage->Name)
+                return false;
+        }
+
+        return !Calls.ClientHasInitializedLevelFor || Calls.ClientHasInitializedLevelFor(Connection, Actor);
+    }
+
+    bool IsRelevantToAny(const AActor* Actor, const std::vector<FNetViewer*>& Viewers)
+    {
+        const int Slot = FindIsNetRelevantForVft();
+        if (!Slot)
+            return true;
+
+        using FIsNetRelevantFor = bool (*)(const AActor*, const AActor*, const AActor*, const FVector&);
+        const auto IsNetRelevantFor = reinterpret_cast<FIsNetRelevantFor>(Actor->Vft[Slot]);
+
+        for (FNetViewer* Viewer : Viewers)
+            if (Viewer && IsNetRelevantFor(Actor, Viewer->InViewer, Viewer->ViewTarget, Viewer->ViewLocation))
+                return true;
+
+        return false;
+    }
+
+    // For owner-only actors: which of these players owns it, if any
+    UNetConnection* OwningConnection(const AActor* Actor, const std::vector<FNetViewer*>& Viewers, bool& bOutMissingViewTarget)
+    {
+        bOutMissingViewTarget = false;
+
+        const int Slot = FindIsNetRelevantForVft();
+        if (!Slot)
+            return Viewers[0]->Connection;
+
+        // Both virtuals sit a fixed distance after IsNetRelevantFor
+        using FIsRelevancyOwnerFor = bool (*)(const AActor*, const AActor*, const AActor*, const AActor*);
+        using FGetNetOwner = const AActor* (*)(const AActor*);
+        const auto IsRelevancyOwnerFor = reinterpret_cast<FIsRelevancyOwnerFor>(Actor->Vft[Slot + 2]);
+        const auto GetNetOwner = reinterpret_cast<FGetNetOwner>(Actor->Vft[Slot + (VersionInfo.EngineVersion >= 4.19 ? 6 : 5)]);
+
+        const AActor* Owner = GetNetOwner(Actor);
+
+        for (FNetViewer* Viewer : Viewers)
+        {
+            UNetConnection* Connection = Viewer->Connection;
+            auto Controller = Connection->PlayerController;
+
+            if (!Connection->ViewTarget)
+                bOutMissingViewTarget = true;
+
+            if (Owner == Controller || (Controller && Owner == Controller->Pawn) ||
+                (Connection->ViewTarget && IsRelevancyOwnerFor(Connection->ViewTarget, Actor, Owner, Connection->OwningActor)))
+                return Connection;
+        }
+
+        return nullptr;
+    }
+
+    // Something to send to one connection this tick. Lowest priority value goes first
+    struct FQueuedActor
+    {
+        FNetworkObjectInfo* Info;
+        UActorChannel* Channel;
+        float Priority;
+        bool bRelevant;
+        bool bClientCanSee;
+
+        bool operator<(const FQueuedActor& Other) const
+        {
+            return Priority < Other.Priority;
+        }
+    };
+
+    struct FConnectionWork
+    {
+        UNetConnection* Connection;
+        std::vector<FNetViewer*> Viewers; // the player, then any split screen players
+        std::vector<FQueuedActor> Queue;
+    };
+
+    // Points every connection at what it is looking at and lists the ones that can be sent to
+    std::vector<FConnectionWork> CollectConnections(UNetDriver* Driver)
+    {
+        std::vector<FConnectionWork> Work;
+
+        for (auto& Connection : Driver->ClientConnections)
+        {
+            AActor* Owner = Connection->OwningActor;
+            if (!Owner)
+            {
+                Connection->ViewTarget = nullptr;
+                for (auto& Child : Connection->Children)
+                    Child->ViewTarget = nullptr;
+                continue;
+            }
+
+            AActor* Target = nullptr;
+            if (auto Controller = Connection->PlayerController)
+                Target = Controller->GetViewTarget();
+            Connection->ViewTarget = Target ? Target : Owner;
+
+            FConnectionWork& Entry = Work.emplace_back();
+            Entry.Connection = Connection;
+            Entry.Viewers.push_back(FNetViewer::Make(Connection));
+
+            for (auto& Child : Connection->Children)
             {
                 if (auto Controller = Child->PlayerController)
                 {
                     Child->ViewTarget = Controller->GetViewTarget();
-                    Viewers.Add(FNetViewer::Create(Child));
+                    Entry.Viewers.push_back(FNetViewer::Make(Child));
                 }
                 else
                     Child->ViewTarget = nullptr;
             }
-            ViewerMap[Conn] = Viewers;
         }
-        else
-        {
-            Conn->ViewTarget = nullptr;
-            for (auto& Child : Conn->Children)
-                Child->ViewTarget = nullptr;
-        }
+
+        return Work;
     }
-}
 
-static FNetworkObjectList& GetNetworkObjectList(UNetDriver* Driver)
-{
-    return *(*(class TSharedPtr<FNetworkObjectList>*)(__int64(Driver) + NetworkObjectListOffset));
-}
-
-UNetConnection* IsActorOwnedByAndRelevantToConnection(const AActor* Actor, TArray<FNetViewer*>& ConnViewers, bool& bOutHasNullViewTarget)
-{
-    auto IsNetRelevantForIdx = FindIsNetRelevantForVft();
-    if (IsNetRelevantForIdx == 0)
-        return ConnViewers[0]->Connection;
-
-    bool (*&IsRelevancyOwnerFor)(const AActor*, const AActor*, const AActor*, const AActor*) = decltype(IsRelevancyOwnerFor)(Actor->Vft[IsNetRelevantForIdx + 2]);
-    AActor* (*&GetNetOwner)(const AActor*) = decltype(GetNetOwner)(Actor->Vft[IsNetRelevantForIdx + (VersionInfo.EngineVersion >= 4.19 ? 6 : 5)]);
-
-    const AActor* ActorOwner = GetNetOwner(Actor);
-
-    bOutHasNullViewTarget = false;
-
-    for (auto& Viewer : ConnViewers)
+    // Too far from everyone on this connection to be worth sending
+    bool OutOfRange(AActor* Actor, const std::vector<FNetViewer*>& Viewers, FFrame& Stack)
     {
-        auto Conn = Viewer->Connection;
+        FVector Location;
+        Calls.GetActorLocation(Actor, Stack, &Location);
 
-        if (Conn->ViewTarget == nullptr)
-        {
-            bOutHasNullViewTarget = true;
-        }
+        for (FNetViewer* Viewer : Viewers)
+            if (!((Location - Viewer->ViewLocation).SizeSquared() > Actor->NetCullDistanceSquared))
+                return false;
 
-        if (ActorOwner == Conn->PlayerController || (Conn->PlayerController && ActorOwner == Conn->PlayerController->Pawn) ||
-            (Conn->ViewTarget && IsRelevancyOwnerFor(Conn->ViewTarget, Actor, ActorOwner, Conn->OwningActor)))
-        {
-            return Conn;
-        }
-    }
-
-    return nullptr;
-}
-
-bool IsActorRelevantToConnection(const AActor* Actor, const TArray<FNetViewer*>& ConnectionViewers)
-{
-    auto IsNetRelevantForIdx = FindIsNetRelevantForVft();
-    if (IsNetRelevantForIdx == 0)
         return true;
+    }
 
-    bool (*&IsNetRelevantFor)(const AActor*, const AActor*, const AActor*, const FVector&) = decltype(IsNetRelevantFor)(Actor->Vft[IsNetRelevantForIdx]);
-
-    for (auto& Viewer : ConnectionViewers)
+    // Decides what happens between one actor and one connection. Returns true if anyone wants it
+    bool ConsiderActor(UNetDriver* Driver, FNetworkObjectInfo* Info, FConnectionWork& Work, FFrame& Stack)
     {
-        if (!Viewer)
-            continue;
+        AActor* Actor = Info->Actor;
+        UNetConnection* Connection = Work.Connection;
+        UActorChannel* Channel = ChannelFor(Connection, Actor);
+        const bool bClientCanSee = ClientCanSee(Driver, Actor, Connection);
 
-        if (IsNetRelevantFor(Actor, Viewer->InViewer, Viewer->ViewTarget, Viewer->ViewLocation))
+        if (!Channel && (!bClientCanSee || !IsRelevantToAny(Actor, Work.Viewers)))
+            return false;
+
+        bool bDistanceCulls = !Actor->bAlwaysRelevant && !Actor->bTearOff;
+
+        if (Actor->bOnlyRelevantToOwner)
         {
+            bDistanceCulls = false;
+
+            bool bMissingViewTarget = false;
+            if (!OwningConnection(Actor, Work.Viewers, bMissingViewTarget))
+            {
+                // Not theirs any more. Close the channel once it has been stale long enough
+                if (!bMissingViewTarget && Channel && Driver->GetTime() - Channel->GetRelevantTime() >= Driver->RelevantTimeout &&
+                    Calls.CloseActorChannel)
+                    Calls.CloseActorChannel(Channel, 3);
+
+                return false;
+            }
+        }
+        else if (VersionInfo.FortniteVersion >= 20) // dormancy misbehaves on older builds
+        {
+            if (Info->DormantConnections.Contains(Connection))
+                return false;
+
+            if (Actor->GetNetDormancy() > 1 && Channel && !Channel->IsPendingDormancy() && !Channel->IsDormant() && Calls.StartBecomingDormant)
+                Calls.StartBecomingDormant(Channel);
+        }
+
+        const bool bRelevant = bClientCanSee && !Actor->bTearOff && (!Channel || Driver->GetTime() - Channel->GetRelevantTime() > 1.0) &&
+                               IsRelevantToAny(Actor, Work.Viewers);
+        const bool bStillFresh = bRelevant || (Channel && Driver->GetTime() - Channel->GetRelevantTime() < Driver->RelevantTimeout);
+
+        if (!bStillFresh)
+        {
+            if (Channel && (Actor->bTearOff || !bClientCanSee || !IsStartupActor(Actor)) && Calls.CloseActorChannel)
+                Calls.CloseActorChannel(Channel, Actor->bTearOff ? 4 : 3);
+
+            return false;
+        }
+
+        if (Channel && !Channel->Actor)
+            return false;
+
+        bool bIsViewer = false, bIsViewed = false;
+        for (FNetViewer* Viewer : Work.Viewers)
+        {
+            bIsViewer |= Actor == Viewer->InViewer;
+            bIsViewed |= Actor == Viewer->ViewTarget;
+        }
+
+        // Still wanted, just not queued for this connection
+        if (bDistanceCulls && bIsViewer && Actor->RootComponent && OutOfRange(Actor, Work.Viewers, Stack))
             return true;
-        }
+
+        float Priority = Actor->NetDormancy > 1 ? -1.5f : 0.f;
+
+        // The player's own controller and whatever they're looking at go first
+        if (bIsViewer || bIsViewed)
+            Priority = -(std::numeric_limits<float>::max)();
+
+        Work.Queue.push_back({ Info, Channel, Priority, bRelevant, bClientCanSee });
+        return true;
     }
 
-    return false;
-}
-
-bool IsLevelInitializedForActor(const UNetDriver* NetDriver, const AActor* InActor, UNetConnection* InConnection)
-{
-    static bool (*ClientHasInitializedLevelFor)(const UNetConnection*, const UObject*) = decltype(ClientHasInitializedLevelFor)(FindClientHasInitializedLevelFor());
-
-    const bool bCorrectWorld = NetDriver->WorldPackage != nullptr && (!ClientWorldPackageNameOffset || *(FName*)(__int64(InConnection) + ClientWorldPackageNameOffset) == NetDriver->WorldPackage->Name) &&
-                               (!ClientHasInitializedLevelFor || ClientHasInitializedLevelFor(InConnection, InActor));
-    const bool bIsConnectionPC = (InActor == InConnection->PlayerController);
-    return bCorrectWorld || bIsConnectionPC;
-}
-
-struct FPrioActor
-{
-    FNetworkObjectInfo* ActorInfo;
-    UActorChannel* Channel;
-    float Priority;
-    bool bIsRelevant;
-    bool bLevelInitializedForActor;
-
-    bool operator<(const FPrioActor& _Rhs) const
+    UActorChannel* OpenChannelByName(UNetConnection* Connection)
     {
-        return Priority < _Rhs.Priority;
-    }
-};
+        static FName ActorName = FName(L"Actor");
 
-std::unordered_map<UNetConnection*, UEAllocatedVector<FPrioActor>> PriorityLists;
-
-void (*GetActorLocation)(AActor*, FFrame&, FVector*);
-void ServerReplicateActors(UNetDriver* Driver, float DeltaSeconds)
-{
-    if (!ReplicationFrameOffset)
-        return;
-
-    (*(int*)(__int64(Driver) + ReplicationFrameOffset))++;
-
-    BuildViewerMap(Driver);
-    if (ViewerMap.size() == 0)
-        return;
-
-    static FName ActorName = FName(L"Actor");
-
-    auto& NetworkObjectList = GetNetworkObjectList(Driver);
-    auto& ActiveNetworkObjects = NetworkObjectList.ActiveNetworkObjects;
-    auto IsNetReady = (int32 (*)(UNetConnection*, bool))FindIsNetReady();
-    static auto CloseActorChannel = (void (*)(UActorChannel*, uint8_t))FindCloseActorChannel();
-
-    for (auto& ViewerPair : ViewerMap)
-    {
-        auto& Conn = ViewerPair.first;
-        auto& Viewers = ViewerPair.second;
-
-        UEAllocatedVector<FPrioActor> List;
-        List.reserve(ActiveNetworkObjects.Num());
-
-        PriorityLists[Conn] = List;
+        using FCreateByName = UActorChannel* (*)(UNetConnection*, FName*, uint8_t, int);
+        return reinterpret_cast<FCreateByName>(Calls.CreateChannel)(Connection, &ActorName, 2, -1);
     }
 
-    auto TimeSeconds = UGameplayStatics::GetTimeSeconds(UWorld::GetWorld());
-
-    auto Scale = Driver->NetServerMaxTickRate / Config::TickRate;
-    FFrame FakeStack;
-    for (auto& ActorInfo : ActiveNetworkObjects)
+    UActorChannel* OpenChannel(UNetConnection* Connection)
     {
-        // if (/*!ActorInfo->bPendingNetUpdate && */TimeSeconds <= ActorInfo->NextUpdateTime)
-        //	continue;
+        if (VersionInfo.FortniteVersion >= 20)
+            return OpenChannelByName(Connection);
 
-        auto Actor = ActorInfo->Actor;
+        using FCreateByType = UActorChannel* (*)(UNetConnection*, int, bool, int32_t);
+        return reinterpret_cast<FCreateByType>(Calls.CreateChannel)(Connection, 2, true, -1);
+    }
 
-        if (!Actor || /*!Actor->bActorInitialized || */ Actor->NetDriverName != Driver->NetDriverName)
+    // Tells a client about actors destroyed before it ever saw them. GUIDs are 64 bit from 5.3
+    template <typename TGuid>
+    void SendDestroyedActors(UNetDriver* Driver, UNetConnection* Connection)
+    {
+        auto& Destructions = *reinterpret_cast<TMap<TGuid, FActorDestructionInfo*>*>(__int64(Driver) + DestroyedMembers.InDriver);
+        auto& Pending = *reinterpret_cast<TSet<TGuid>*>(__int64(Connection) + DestroyedMembers.InConnection);
+
+        for (auto& Guid : Pending)
         {
-            continue;
-        }
-
-        auto Outer = Actor->Outer;
-        if (Actor->bActorIsBeingDestroyed || (TUObjectArray::GetItemByIndex(Actor->Index)->Flags & ((1 << 29) | (1 << 21))) || Actor->RemoteRole == 0 ||
-            ((Actor->HasbNetStartup() ? Actor->bNetStartup : false) && Actor->NetDormancy == 4))
-        {
-            ActorInfo->NextUpdateTime = 43857458734643857485478534.f; // never gonna update lol
-            // RemoveNetworkActor(&NetworkObjectList, Actor);
-            continue;
-        }
-
-        if (!Actor->bReplicates)
-            continue;
-
-        bool bAnyRelevant = false;
-        for (auto& ViewerPair : ViewerMap)
-        {
-            auto Conn = ViewerPair.first;
-            auto& Viewers = ViewerPair.second;
-            UActorChannel* Channel = nullptr;
-
-            for (auto& Chan : Conn->OpenChannels)
-            {
-                if (Chan->Class != UActorChannel::StaticClass() || Chan->Actor != Actor)
-                    continue;
-
-                Channel = Chan;
-                break;
-            }
-
-            bool bLevelInitializedForActor = IsLevelInitializedForActor(Driver, Actor, Conn);
-            if (!Channel && (!bLevelInitializedForActor || !IsActorRelevantToConnection(Actor, Viewers)))
+            auto Found = Destructions.Search([&](TGuid& Key, FActorDestructionInfo*&) { return Key == Guid; });
+            if (!Found)
                 continue;
 
-            auto PriorityConn = Conn;
-            bool bDoCullCheck = true;
+            FActorDestructionInfo* Info = *Found;
 
-            if (Actor->bAlwaysRelevant || Actor->bTearOff)
-                bDoCullCheck = false;
-
-            if (Actor->bOnlyRelevantToOwner)
+            if (Calls.SetChannelActorForDestroy)
             {
-                bDoCullCheck = false;
-                bool bHasNullViewTarget = false;
-
-                if (!(PriorityConn = IsActorOwnedByAndRelevantToConnection(Actor, Viewers, bHasNullViewTarget)))
-                {
-                    if (!bHasNullViewTarget && Channel != NULL && Driver->GetTime() - Channel->GetRelevantTime() >= Driver->RelevantTimeout)
-                        CloseActorChannel(Channel, 3);
-
-                    continue;
-                }
+                if (UActorChannel* Channel = OpenChannelByName(Connection))
+                    Calls.SetChannelActorForDestroy(Channel, Info);
             }
-            else if (VersionInfo.FortniteVersion >= 20) // its broken on legacy builds. idk why
-            {
-                if (VersionInfo.FortniteVersion == 1.72 || VersionInfo.FortniteVersion == 0.00)
-                {
-                    auto& DormantConnections = *(TSet<TWeakObjectPtr<UNetConnection>>*)(__int64(ActorInfo.Get()) + 0x28);
-
-                    if (DormantConnections.Contains(Conn))
-                        continue;
-                }
-                else if (ActorInfo->DormantConnections.Contains(Conn))
-                    continue;
-
-                static auto FlushDormancy = FindFlushDormancy();
-                if (VersionInfo.FortniteVersion != 1.72 && VersionInfo.FortniteVersion != 0.00 && (VersionInfo.FortniteVersion >= 20 || FlushDormancy))
-                    if (Actor->GetNetDormancy() > 1 && Channel && !Channel->IsPendingDormancy() && !Channel->IsDormant())
-                        ((int32 (*)(UActorChannel*))FindStartBecomingDormant())(Channel);
-            }
-
-            bool bIsRelevant = bLevelInitializedForActor && !Actor->bTearOff && (!Channel || Driver->GetTime() - Channel->GetRelevantTime() > 1.0) && IsActorRelevantToConnection(Actor, Viewers);
-            bool bIsRecentlyRelevant = bIsRelevant || (Channel && Driver->GetTime() - Channel->GetRelevantTime() < Driver->RelevantTimeout);
-
-            if (bIsRecentlyRelevant && (!Channel || Channel->Actor))
-            {
-                bAnyRelevant = true;
-                auto Priority = 0.f;
-
-                bool bIsAController = false;
-                for (auto& Viewer : Viewers)
-                {
-                    if (Actor == Viewer->InViewer)
-                        bIsAController = true;
-                }
-                if (Actor->RootComponent && bIsAController)
-                {
-                    FVector Loc;
-
-                    GetActorLocation(Actor, FakeStack, &Loc);
-
-                    float SmallestDisSquared = (std::numeric_limits<float>::max)();
-                    int32 ViewersThatSkipActor = 0;
-
-                    for (auto& Viewer : Viewers)
-                    {
-                        auto DistanceSquared = (Loc - Viewer->ViewLocation).SizeSquared();
-                        if (DistanceSquared < SmallestDisSquared)
-                            SmallestDisSquared = (float)DistanceSquared;
-
-                        if (bDoCullCheck && DistanceSquared > Actor->NetCullDistanceSquared)
-                            ViewersThatSkipActor++;
-                    }
-
-                    if (bDoCullCheck && ViewersThatSkipActor == Viewers.Num())
-                        continue;
-
-                    const float MaxDistanceScaling = 60000.f * 60000.f;
-
-                    const float DistanceFactor = std::clamp((SmallestDisSquared) / MaxDistanceScaling, 0.f, 1.f);
-
-                    Priority += DistanceFactor;
-                }
-
-                if (Actor->NetDormancy > 1)
-                    Priority -= 1.5f;
-
-                for (auto& Viewer : Viewers)
-                    if (Actor == Viewer->ViewTarget || Actor == Viewer->InViewer)
-                        Priority = -(std::numeric_limits<float>::max)();
-
-                auto& PriorityList = PriorityLists[Conn];
-                PriorityList.push_back({ ActorInfo.Get(), Channel, Priority, bIsRelevant, bLevelInitializedForActor });
-            }
-
-            if (Channel && !bIsRecentlyRelevant && (Actor->bTearOff || !bLevelInitializedForActor || !(Actor->HasbNetStartup() ? Actor->bNetStartup : false)))
-            {
-                CloseActorChannel(Channel, Actor->bTearOff ? 4 : 3);
-                continue;
-            }
+            else if (Calls.SendDestructionInfo)
+                Calls.SendDestructionInfo(Driver, Connection, Info);
         }
 
-        // ActorInfo->NextUpdateTime = TimeSeconds + Scale / Actor->NetUpdateFrequency;
-
-        if (bAnyRelevant)
-            ((void (*)(AActor*, UNetDriver*))FindCallPreReplication())(Actor, Driver);
+        Pending.Reset();
     }
 
-    for (auto& PriorityListPair : PriorityLists)
+    void SendMoveAdjustment(UNetConnection* Connection)
     {
-        auto Conn = PriorityListPair.first;
-        auto& Viewers = ViewerMap[Conn];
-        auto& PriorityActors = PriorityListPair.second;
-        int i = 0;
+        if (Calls.SendClientAdjustment && Connection && Connection->PlayerController)
+            Calls.SendClientAdjustment(Connection->PlayerController);
+    }
 
-        if (!Conn->ViewTarget)
-            goto _out;
+    // IsNetReady is only asked like this before 22
+    bool IsSaturated(UNetConnection* Connection)
+    {
+        return Calls.IsNetReady && VersionInfo.FortniteVersion < 22 && !Calls.IsNetReady(Connection, false);
+    }
 
-        std::sort(PriorityActors.begin(), PriorityActors.end());
+    void SendQueuedActor(UNetDriver* Driver, UNetConnection* Connection, const FQueuedActor& Queued, UActorChannel*& Channel)
+    {
+        AActor* Actor = Queued.Info->Actor;
 
-        if (IsNetReady && VersionInfo.FortniteVersion < 22 && !IsNetReady(Conn, false))
-            goto _out;
-
-        if (DestroyedStartupOrDormantActorGUIDsOffset)
+        if (!Channel)
         {
-            static auto& DestroyedStartupOrDormantActors = *(TMap<uint32, FActorDestructionInfo*>*)(__int64(Driver) + DestroyedStartupOrDormantActorsOffset);
-            static auto& DestroyedStartupOrDormantActors_UE53 = *(TMap<uint64, FActorDestructionInfo*>*)(__int64(Driver) + DestroyedStartupOrDormantActorsOffset);
-            auto& DestroyedStartupOrDormantActorGUIDs = *(TSet<uint32>*)(__int64(Conn) + DestroyedStartupOrDormantActorGUIDsOffset);
-            auto& DestroyedStartupOrDormantActorGUIDs_UE53 = *(TSet<uint64>*)(__int64(Conn) + DestroyedStartupOrDormantActorGUIDsOffset);
-            auto& ClientVisibleLevelNames = *(TSet<int32>*)(__int64(Conn) + ClientVisibleLevelNamesOffset);
-            static auto SetChannelActorForDestroy = (void (*)(UActorChannel*, FActorDestructionInfo*))FindSetChannelActorForDestroy();
-            static auto SendDestructionInfo = (void (*)(UNetDriver*, UNetConnection*, FActorDestructionInfo*))FindSendDestructionInfo();
+            Channel = OpenChannel(Connection);
+            if (!Channel)
+                return;
 
+            Calls.SetChannelActor(Channel, Actor, 0);
+        }
+
+        if (Queued.bRelevant)
+            Channel->GetRelevantTime() = Driver->GetTime() + 0.5 * (static_cast<float>(rand()) / 32767.f);
+
+        // Really UChannel::IsNetReady, which we don't have
+        if (VersionInfo.FortniteVersion >= 22 || (Calls.IsNetReady && Calls.IsNetReady(Connection, false)))
+            Calls.ReplicateActor(Channel);
+        else
+            Actor->ForceNetUpdate();
+    }
+
+    void FlushQueue(UNetDriver* Driver, FConnectionWork& Work)
+    {
+        UNetConnection* Connection = Work.Connection;
+        if (!Connection->ViewTarget)
+            return;
+
+        std::sort(Work.Queue.begin(), Work.Queue.end());
+
+        if (IsSaturated(Connection))
+            return;
+
+        if (DestroyedMembers.InConnection)
+        {
             if (VersionInfo.EngineVersion >= 5.3)
-            {
-                for (auto& NetGUID : DestroyedStartupOrDormantActorGUIDs_UE53)
-                {
-                    auto DestructionInfoPtr = DestroyedStartupOrDormantActors_UE53.Search([&](uint64& GUID, FActorDestructionInfo*& InfoUPtr)
-                    { return GUID == NetGUID /* && (InfoUPtr->StreamingLevelName == FName(0) || ClientVisibleLevelNames.Contains(InfoUPtr->StreamingLevelName.ComparisonIndex))*/; });
-
-                    if (DestructionInfoPtr)
-                    {
-                        auto DestructionInfo = *DestructionInfoPtr;
-
-                        if (SetChannelActorForDestroy)
-                        {
-                            auto Channel = ((UActorChannel * (*)(UNetConnection*, FName*, uint8_t, int)) FindCreateChannel())(Conn, &ActorName, 2, -1);
-
-                            if (Channel)
-                                SetChannelActorForDestroy(Channel, DestructionInfo);
-                        }
-                        else if (SendDestructionInfo)
-                            SendDestructionInfo(Driver, Conn, DestructionInfo);
-                        // printf("Path: %s\n", DestructionInfo->PathName.ToString().c_str());
-                    }
-                }
-                DestroyedStartupOrDormantActorGUIDs_UE53.Reset();
-            }
+                SendDestroyedActors<uint64>(Driver, Connection);
             else
-            {
-                for (auto& NetGUID : DestroyedStartupOrDormantActorGUIDs)
-                {
-                    auto DestructionInfoPtr = DestroyedStartupOrDormantActors.Search([&](uint32& GUID, FActorDestructionInfo*& InfoUPtr)
-                    { return GUID == NetGUID /* && (InfoUPtr->StreamingLevelName == FName(0) || ClientVisibleLevelNames.Contains(InfoUPtr->StreamingLevelName.ComparisonIndex))*/; });
-
-                    if (DestructionInfoPtr)
-                    {
-                        auto DestructionInfo = *DestructionInfoPtr;
-
-                        if (SetChannelActorForDestroy)
-                        {
-                            auto Channel = ((UActorChannel * (*)(UNetConnection*, FName*, uint8_t, int)) FindCreateChannel())(Conn, &ActorName, 2, -1);
-
-                            if (Channel)
-                                SetChannelActorForDestroy(Channel, DestructionInfo);
-                        }
-                        else if (SendDestructionInfo)
-                            SendDestructionInfo(Driver, Conn, DestructionInfo);
-                        // printf("Path: %s\n", DestructionInfo->PathName.ToString().c_str());
-                    }
-                }
-                DestroyedStartupOrDormantActorGUIDs.Reset();
-            }
+                SendDestroyedActors<uint32>(Driver, Connection);
         }
 
-        static auto SendClientAdjustment = FindSendClientAdjustment();
-        if (SendClientAdjustment)
-            for (auto& Viewer : Viewers)
-            {
-                if (Viewer->Connection->PlayerController)
-                    ((void (*)(AFortPlayerControllerAthena*))SendClientAdjustment)(Viewer->Connection->PlayerController);
-            }
+        for (FNetViewer* Viewer : Work.Viewers)
+            SendMoveAdjustment(Viewer->Connection);
 
-        for (auto& PriorityActor : PriorityActors)
+        for (const FQueuedActor& Queued : Work.Queue)
         {
-            auto ActorInfo = PriorityActor.ActorInfo;
-
-            UActorChannel* Channel = PriorityActor.Channel;
-
-            if (!Channel || Channel->Actor)
-            {
-                auto Actor = ActorInfo->Actor;
-
-                if (!Channel)
-                {
-                    if (VersionInfo.FortniteVersion >= 20)
-                        Channel = ((UActorChannel * (*)(UNetConnection*, FName*, uint8_t, int)) FindCreateChannel())(Conn, &ActorName, 2, -1);
-                    else
-                        Channel = ((UActorChannel * (*)(UNetConnection*, int, bool, int32_t)) FindCreateChannel())(Conn, 2, true, -1);
-
-                    if (Channel)
-                        ((void (*)(UActorChannel*, AActor*, uint8_t))FindSetChannelActor())(Channel, Actor, 0);
-                }
-
-                if (Channel)
-                {
-                    if (PriorityActor.bIsRelevant)
-                        Channel->GetRelevantTime() = Driver->GetTime() + 0.5 * ((float)rand() / 32767.f);
-
-                    if (VersionInfo.FortniteVersion >= 22 || (IsNetReady && IsNetReady(Conn, false))) // actually uchannel::isnetready
-                        ((int32 (*)(UActorChannel*))FindReplicateActor())(Channel);
-                    else
-                        Actor->ForceNetUpdate();
-
-                    if (IsNetReady && VersionInfo.FortniteVersion < 22 && !IsNetReady(Conn, false))
-                    {
-                        break;
-                    }
-                }
-
-                if (Channel && Actor->bTearOff && (!PriorityActor.bLevelInitializedForActor || !(Actor->HasbNetStartup() ? Actor->bNetStartup : false)))
-                    CloseActorChannel(Channel, 4);
-            }
-            i++;
-        }
-
-    _out:
-        PriorityActors.clear();
-    }
-    PriorityLists.clear();
-
-    for (auto& ViewerPair : ViewerMap)
-    {
-        for (auto& Viewer : ViewerPair.second)
-            free(Viewer);
-
-        ViewerPair.second.Free();
-    }
-
-    ViewerMap.clear();
-}
-
-enum class EReplicationSystemSendPass : unsigned
-{
-    Invalid,
-    PostTickDispatch,
-    TickFlush,
-};
-
-struct FSendUpdateParams
-{
-    EReplicationSystemSendPass SendPass = EReplicationSystemSendPass::TickFlush;
-    float DeltaSeconds = 0.f;
-};
-
-void SendClientMoveAdjustments(UNetDriver* Driver)
-{
-    static auto SendClientAdjustment = (void (*)(AFortPlayerControllerAthena*))FindSendClientAdjustment();
-    if (SendClientAdjustment)
-    {
-        for (UNetConnection* Connection : Driver->ClientConnections)
-        {
-            if (Connection == nullptr || Connection->ViewTarget == nullptr)
+            UActorChannel* Channel = Queued.Channel;
+            if (Channel && !Channel->Actor)
                 continue;
 
-            if (AFortPlayerControllerAthena* PC = Connection->PlayerController)
-                SendClientAdjustment(PC);
+            AActor* Actor = Queued.Info->Actor;
+            SendQueuedActor(Driver, Connection, Queued, Channel);
 
-            for (UNetConnection* ChildConnection : Connection->Children)
-            {
-                if (ChildConnection == nullptr)
-                    continue;
+            if (!Channel)
+                continue;
 
-                if (AFortPlayerControllerAthena* PC = ChildConnection->PlayerController)
-                    SendClientAdjustment(PC);
-            }
+            // Out of bandwidth: the rest waits for a later tick
+            if (IsSaturated(Connection))
+                break;
+
+            if (Actor->bTearOff && (!Queued.bClientCanSee || !IsStartupActor(Actor)) && Calls.CloseActorChannel)
+                Calls.CloseActorChannel(Channel, 4);
         }
     }
-}
 
-void (*SetNetDormancyOG)(AActor* Actor, int NewDormancy);
-void SetNetDormancy(AActor* Actor, int NewDormancy)
-{
-    auto Driver = (UNetDriver*)UWorld::GetWorld()->NetDriver;
-
-    SetNetDormancyOG(Actor, NewDormancy);
-
-    if (Driver)
-        if (NewDormancy <= 1)
-            for (auto& Conn : Driver->ClientConnections)
-                ((void (*)(UNetConnection*, AActor*))FindFlushDormancy())(Conn, Actor);
-}
-
-void (*FlushNetDormancyOG)(AActor* Actor);
-void FlushNetDormancy(AActor* Actor)
-{
-    auto Driver = (UNetDriver*)UWorld::GetWorld()->NetDriver;
-
-    FlushNetDormancyOG(Actor);
-
-    if (Driver)
-        if (Actor->NetDormancy > 1)
-            for (auto& Conn : Driver->ClientConnections)
-                ((void (*)(UNetConnection*, AActor*))FindFlushDormancy())(Conn, Actor);
-}
-
-uint64_t ServerReplicateActors_ = 0;
-
-void OnClientTick(UNetDriver* Driver)
-{
-    static bool bLogged = false;
-    if (!bLogged)
+    // The replacement for UNetDriver::ServerReplicateActors on builds with no graph and no Iris
+    void ReplicateActors(UNetDriver* Driver)
     {
-        bLogged = true;
-        printf("Client connected, replicating\n");
+        if (!DriverMembers.ReplicationFrame)
+            return;
+
+        ++*reinterpret_cast<int*>(__int64(Driver) + DriverMembers.ReplicationFrame);
+
+        std::vector<FConnectionWork> Connections = CollectConnections(Driver);
+        if (Connections.empty())
+            return;
+
+        auto& Objects = *reinterpret_cast<TEngineSharedPtr<FNetworkObjectList>*>(__int64(Driver) + DriverMembers.NetworkObjects)->Object;
+
+        FFrame Stack;
+
+        for (auto& Info : Objects.ActiveNetworkObjects)
+        {
+            AActor* Actor = Info->Actor;
+            if (!Actor || Actor->NetDriverName != Driver->NetDriverName)
+                continue;
+
+            if (NeverNeedsSending(Actor))
+            {
+                Info->NextUpdateTime = 1.0e25; // effectively never
+                continue;
+            }
+
+            if (!Actor->bReplicates)
+                continue;
+
+            bool bWanted = false;
+            for (FConnectionWork& Work : Connections)
+                bWanted |= ConsiderActor(Driver, Info.Get(), Work, Stack);
+
+            if (bWanted)
+                Calls.CallPreReplication(Actor, Driver);
+        }
+
+        for (FConnectionWork& Work : Connections)
+        {
+            FlushQueue(Driver, Work);
+
+            for (FNetViewer* Viewer : Work.Viewers)
+                free(Viewer);
+        }
     }
 
-    for (auto Connection : Driver->ClientConnections)
+    void (*SetNetDormancyOG)(AActor* Actor, int NewDormancy);
+    void (*FlushNetDormancyOG)(AActor* Actor);
+
+    void FlushForEveryone(UNetDriver* Driver, AActor* Actor)
     {
-        if (Connection && Connection->PlayerController)
-            AFortGameMode::FinishLoading(Connection->PlayerController);
+        for (auto& Connection : Driver->ClientConnections)
+            Calls.FlushDormancy(Connection, Actor);
+    }
+
+    void SetNetDormancy(AActor* Actor, int NewDormancy)
+    {
+        auto Driver = static_cast<UNetDriver*>(UWorld::GetWorld()->NetDriver);
+
+        SetNetDormancyOG(Actor, NewDormancy);
+
+        if (Driver && NewDormancy <= 1)
+            FlushForEveryone(Driver, Actor);
+    }
+
+    void FlushNetDormancy(AActor* Actor)
+    {
+        auto Driver = static_cast<UNetDriver*>(UWorld::GetWorld()->NetDriver);
+
+        FlushNetDormancyOG(Actor);
+
+        if (Driver && Actor->NetDormancy > 1)
+            FlushForEveryone(Driver, Actor);
+    }
+
+    void OnClientTick(UNetDriver* Driver)
+    {
+        static bool bLogged = false;
+        if (!bLogged)
+        {
+            bLogged = true;
+            printf("Client connected, replicating\n");
+        }
+
+        for (auto Connection : Driver->ClientConnections)
+            if (Connection && Connection->PlayerController)
+                AFortGameMode::FinishLoading(Connection->PlayerController);
+    }
+
+    bool BindIris()
+    {
+        Bind(Calls.SendClientAdjustment, FindSendClientAdjustment());
+        Bind(Calls.UpdateIrisViews, FindUpdateIrisReplicationViews());
+        Bind(Calls.PreSendUpdate, FindPreSendUpdate());
+
+        return Calls.UpdateIrisViews && Calls.PreSendUpdate;
+    }
+
+    // Everything is looked up here, before anything gets hooked
+    bool BindActorReplication()
+    {
+        Calls.CreateChannel = FindCreateChannel();
+        Bind(Calls.SetChannelActor, FindSetChannelActor());
+        Bind(Calls.ReplicateActor, FindReplicateActor());
+        Bind(Calls.CallPreReplication, FindCallPreReplication());
+
+        if (!Calls.CreateChannel || !Calls.SetChannelActor || !Calls.ReplicateActor || !Calls.CallPreReplication)
+            return false;
+
+        Bind(Calls.SendClientAdjustment, FindSendClientAdjustment());
+        FindIsNetRelevantForVft();
+        Bind(Calls.CloseActorChannel, FindCloseActorChannel());
+        Bind(Calls.StartBecomingDormant, FindStartBecomingDormant());
+        Bind(Calls.ClientHasInitializedLevelFor, FindClientHasInitializedLevelFor());
+        Bind(Calls.SetChannelActorForDestroy, FindSetChannelActorForDestroy());
+        Bind(Calls.SendDestructionInfo, FindSendDestructionInfo());
+        Bind(Calls.IsNetReady, FindIsNetReady());
+        Calls.GetActorLocation =
+            (void (*)(AActor*, FFrame&, FVector*))AActor::GetDefaultObj()->GetFunction("K2_GetActorLocation")->GetNativeFunc();
+
+        if (VersionInfo.FortniteVersion < 3.4)
+            Bind(Calls.FlushDormancy, FindFlushDormancy());
+
+        return true;
     }
 }
+
+FNetViewer* FNetViewer::Make(UNetConnection* Connection)
+{
+    auto Viewer = static_cast<FNetViewer*>(calloc(1, FNetViewer::Size()));
+    auto Controller = Connection->PlayerController;
+
+    Viewer->Connection = Connection;
+    Viewer->InViewer = Controller ? static_cast<AActor*>(Controller) : Connection->OwningActor;
+    Viewer->ViewTarget = Connection->ViewTarget;
+
+    // With no controller the location and direction stay zero
+    if (!Controller)
+        return Viewer;
+
+    FRotator Rotation{};
+    if (auto Target = Controller->GetViewTarget())
+        Target->GetActorEyesViewPoint(&Viewer->ViewLocation, &Rotation);
+
+    constexpr double ToRadians = 0.017453292519943295;
+    const double Pitch = FRotator::UnwindDegrees(Rotation.Pitch) * ToRadians;
+    const double Yaw = FRotator::UnwindDegrees(Rotation.Yaw) * ToRadians;
+    Viewer->ViewDir = FVector(cos(Pitch) * cos(Yaw), cos(Pitch) * sin(Yaw), sin(Pitch));
+
+    return Viewer;
 }
 
-// Versions without a ReplicationGraph or Iris
+// Builds with neither a ReplicationGraph nor Iris
 void UNetDriver::TickFlush(UNetDriver* Driver, float DeltaSeconds)
 {
     if (Driver->ClientConnections.Num() > 0)
     {
         OnClientTick(Driver);
-        ServerReplicateActors(Driver, DeltaSeconds);
+        ReplicateActors(Driver);
     }
 
     TickFlush_Prev(Driver, DeltaSeconds);
@@ -574,7 +708,7 @@ void UNetDriver::TickFlushRepGraph(UNetDriver* Driver, float DeltaSeconds)
         if (Driver->ReplicationDriver)
         {
             OnClientTick(Driver);
-            ((void (*)(UObject*, float))ServerReplicateActors_)(Driver->ReplicationDriver, DeltaSeconds);
+            Calls.ReplicateGraph(Driver->ReplicationDriver, DeltaSeconds);
         }
         else
         {
@@ -597,18 +731,24 @@ void UNetDriver::TickFlushIris(UNetDriver* Driver, float DeltaSeconds)
     {
         OnClientTick(Driver);
 
-        auto ReplicationSystem = *(UObject**)(__int64(&Driver->ReplicationDriver) + 8);
-
-        if (ReplicationSystem)
+        // The replication system is stored right after the replication driver
+        if (auto ReplicationSystem = *reinterpret_cast<UObject**>(__int64(&Driver->ReplicationDriver) + 8))
         {
-            static void (*UpdateIrisReplicationViews)(UNetDriver*) = decltype(UpdateIrisReplicationViews)(FindUpdateIrisReplicationViews());
-            static void (*PreSendUpdate)(UObject*, FSendUpdateParams&) = decltype(PreSendUpdate)(FindPreSendUpdate());
+            Calls.UpdateIrisViews(Driver);
 
-            UpdateIrisReplicationViews(Driver);
-            SendClientMoveAdjustments(Driver);
+            for (auto& Connection : Driver->ClientConnections)
+            {
+                if (!Connection || !Connection->ViewTarget)
+                    continue;
+
+                SendMoveAdjustment(Connection);
+                for (auto& Child : Connection->Children)
+                    SendMoveAdjustment(Child);
+            }
+
             FSendUpdateParams Params;
             Params.DeltaSeconds = DeltaSeconds;
-            PreSendUpdate(ReplicationSystem, Params);
+            Calls.PreSendUpdate(ReplicationSystem, Params);
         }
     }
 
@@ -617,128 +757,9 @@ void UNetDriver::TickFlushIris(UNetDriver* Driver, float DeltaSeconds)
 
 void UNetDriver::PostLoadHook()
 {
-    if (VersionInfo.EngineVersion == 4.16)
-    {
-        NetworkObjectListOffset = 0x3f8;
-        ReplicationFrameOffset = 0x288;
-    }
-    else if (VersionInfo.EngineVersion == 4.19)
-    {
-        NetworkObjectListOffset = 0x490;
-        ReplicationFrameOffset = 0x2c8;
-    }
-    else if (VersionInfo.FortniteVersion >= 2.5 && VersionInfo.FortniteVersion <= 3.1)
-    {
-        NetworkObjectListOffset = VersionInfo.FortniteVersion == 3.1 ? 0x4F8 : 0x4F0;
-        ReplicationFrameOffset = 0x328;
-    }
-    else if (VersionInfo.FortniteVersion <= 3.3)
-    {
-        NetworkObjectListOffset = VersionInfo.FortniteVersion == 3.3 ? 0x508 : 0x500;
-        ReplicationFrameOffset = 0x330;
-    }
-    else if (VersionInfo.FortniteVersion >= 20.40 && VersionInfo.FortniteVersion <= 22)
-    {
-        NetworkObjectListOffset = 0x6b8;
-        ReplicationFrameOffset = 0x3d8;
-    }
-    else if (std::floor(VersionInfo.FortniteVersion) == 20)
-    {
-        NetworkObjectListOffset = 0x6c8;
-        ReplicationFrameOffset = 0x3e0;
-    }
-    else if (std::floor(VersionInfo.FortniteVersion) == 22)
-    {
-        NetworkObjectListOffset = 0x708;
-        ReplicationFrameOffset = 0x428;
-    }
-    else if (VersionInfo.FortniteVersion >= 23 && VersionInfo.FortniteVersion < 24.30)
-    {
-        ReplicationFrameOffset = VersionInfo.FortniteVersion == 24.20 ? 0x438 : 0x440;
-        NetworkObjectListOffset = VersionInfo.FortniteVersion < 24 ? 0x720 : 0x730;
-    }
-    else if (VersionInfo.FortniteVersion >= 24.30 && VersionInfo.FortniteVersion < 28)
-    {
-        NetworkObjectListOffset = VersionInfo.FortniteVersion < 25.11 ? 0x738 : 0x750;
-        ReplicationFrameOffset = VersionInfo.FortniteVersion < 25.11 ? 0x440 : 0x458;
-    }
-    else if (VersionInfo.FortniteVersion >= 28)
-    {
-        NetworkObjectListOffset = 0x760;
-        ReplicationFrameOffset = 0x468;
-    }
-
-    if (VersionInfo.FortniteVersion <= 1.72 && VersionInfo.FortniteVersion != 1.1 && VersionInfo.FortniteVersion != 1.11)
-        ClientWorldPackageNameOffset = 0x336A8;
-    else if (VersionInfo.FortniteVersion == 1.8 || VersionInfo.FortniteVersion == 1.81 || VersionInfo.FortniteVersion == 1.82 || VersionInfo.FortniteVersion == 1.9)
-        ClientWorldPackageNameOffset = 0x33788;
-    else if (VersionInfo.FortniteVersion == 1.10)
-        ClientWorldPackageNameOffset = 0x337A8;
-    else if (VersionInfo.FortniteVersion == 1.11)
-        ClientWorldPackageNameOffset = 0x337B8;
-    else if (VersionInfo.FortniteVersion >= 2.2 && VersionInfo.FortniteVersion <= 2.4)
-        ClientWorldPackageNameOffset = 0xA17A8;
-    else if (VersionInfo.FortniteVersion == 2.42 || VersionInfo.FortniteVersion == 2.5)
-        ClientWorldPackageNameOffset = 0x17F8;
-    else if (VersionInfo.FortniteVersion == 3.1)
-        ClientWorldPackageNameOffset = 0x1818;
-    else if (VersionInfo.FortniteVersion == 3.2)
-        ClientWorldPackageNameOffset = 0x1820;
-    else if (VersionInfo.FortniteVersion == 3.3)
-        ClientWorldPackageNameOffset = 0x1828;
-    else if (VersionInfo.FortniteVersion < 24 && VersionInfo.FortniteVersion > 23.20)
-        ClientWorldPackageNameOffset = 0x17D0;
-    else if (VersionInfo.FortniteVersion >= 23 && VersionInfo.FortniteVersion <= 23.20)
-        ClientWorldPackageNameOffset = 0x1780;
-    else if (VersionInfo.FortniteVersion >= 22.10 && VersionInfo.FortniteVersion < 23)
-        ClientWorldPackageNameOffset = 0x1730;
-    else if (VersionInfo.FortniteVersion == 22)
-        ClientWorldPackageNameOffset = 0x1740;
-    else if (VersionInfo.FortniteVersion >= 28)
-        ClientWorldPackageNameOffset = 0x1828;
-    else if (VersionInfo.FortniteVersion >= 25.30)
-        ClientWorldPackageNameOffset = 0x1820;
-    else if (VersionInfo.EngineVersion == 5.2)
-        ClientWorldPackageNameOffset = 0x1818;
-    else if (VersionInfo.FortniteVersion >= 24)
-        ClientWorldPackageNameOffset = 0x1820;
-    else if (VersionInfo.FortniteVersion >= 21.20)
-        ClientWorldPackageNameOffset = 0x1708;
-    else if (VersionInfo.FortniteVersion >= 20.20)
-        ClientWorldPackageNameOffset = 0x16b8;
-    else if (VersionInfo.FortniteVersion >= 20)
-        ClientWorldPackageNameOffset = 0x1698;
-
-    if (VersionInfo.FortniteVersion >= 25.10)
-    {
-        DestroyedStartupOrDormantActorsOffset = VersionInfo.FortniteVersion >= 28 ? 0x328 : 0x318;
-        DestroyedStartupOrDormantActorGUIDsOffset = VersionInfo.FortniteVersion >= 28 ? 0x14b8 : (VersionInfo.FortniteVersion < 25.30 ? 0x14a8 : 0x14b0);
-        ClientVisibleLevelNamesOffset = DestroyedStartupOrDormantActorGUIDsOffset + (VersionInfo.FortniteVersion < 24 ? 0x190 : 0x1e0);
-    }
-    else if (VersionInfo.FortniteVersion >= 23)
-    {
-        DestroyedStartupOrDormantActorsOffset = std::floor(VersionInfo.FortniteVersion) == 24 && VersionInfo.FortniteVersion < 24.30 ? 0x2f8 : 0x300;
-        DestroyedStartupOrDormantActorGUIDsOffset = VersionInfo.EngineVersion == 5.2 ? 0x14a8 : 0x14b0;
-        ClientVisibleLevelNamesOffset = DestroyedStartupOrDormantActorGUIDsOffset + (VersionInfo.FortniteVersion < 24 ? 0x190 : 0x1e0);
-    }
-    else if (VersionInfo.FortniteVersion >= 22)
-    {
-        DestroyedStartupOrDormantActorsOffset = 0x2e8;
-        DestroyedStartupOrDormantActorGUIDsOffset = VersionInfo.FortniteVersion >= 22.10 ? 0x14b0 : 0x14c0;
-        ClientVisibleLevelNamesOffset = DestroyedStartupOrDormantActorGUIDsOffset + 0xf0;
-    }
-    else if (VersionInfo.FortniteVersion >= 20.40)
-    {
-        DestroyedStartupOrDormantActorsOffset = 0x2e8;
-        DestroyedStartupOrDormantActorGUIDsOffset = 0x1488;
-        ClientVisibleLevelNamesOffset = DestroyedStartupOrDormantActorGUIDsOffset + 0xa0;
-    }
-    else if (VersionInfo.FortniteVersion >= 20)
-    {
-        DestroyedStartupOrDormantActorsOffset = 0x2f0;
-        DestroyedStartupOrDormantActorGUIDsOffset = VersionInfo.FortniteVersion >= 20.20 ? 0x1488 : 0x1468;
-        ClientVisibleLevelNamesOffset = DestroyedStartupOrDormantActorGUIDsOffset + 0xa0;
-    }
+    DriverMembers = DriverLayoutForBuild();
+    DestroyedMembers = DestroyedLayoutForBuild();
+    ClientWorldPackageName = ClientWorldPackageNameForBuild();
 
     const uint64_t TickFlushAddress = FindTickFlush();
     if (!TickFlushAddress)
@@ -747,9 +768,9 @@ void UNetDriver::PostLoadHook()
         return;
     }
 
-    ServerReplicateActors_ = FindServerReplicateActors();
+    Bind(Calls.ReplicateGraph, FindServerReplicateActors());
 
-    if (ServerReplicateActors_)
+    if (Calls.ReplicateGraph)
     {
         printf("Replication: ReplicationGraph\n");
         Hooking::Hook(TickFlushAddress, (void*)&UNetDriver::TickFlushRepGraph, TickFlush_Prev);
@@ -757,8 +778,7 @@ void UNetDriver::PostLoadHook()
     else if (VersionInfo.EngineVersion >= 5.3 && Config::UseIris)
     {
         printf("Replication: Iris\n");
-        FindSendClientAdjustment();
-        if (!FindUpdateIrisReplicationViews() || !FindPreSendUpdate())
+        if (!BindIris())
         {
             printf("Iris functions not found: players cannot load in on this version\n");
             return;
@@ -768,31 +788,19 @@ void UNetDriver::PostLoadHook()
     else
     {
         printf("Replication: ServerReplicateActors\n");
-        if (!FindCreateChannel() || !FindSetChannelActor() || !FindReplicateActor() || !FindCallPreReplication())
+        if (!BindActorReplication())
         {
             printf("Replication functions not found: players cannot load in on this version\n");
             return;
         }
-
-        // Look the rest up now, before anything gets hooked
-        FindSendClientAdjustment();
-        FindIsNetRelevantForVft();
-        FindCloseActorChannel();
-        FindStartBecomingDormant();
-        FindClientHasInitializedLevelFor();
-        FindSetChannelActorForDestroy();
-        FindSendDestructionInfo();
-        FindIsNetReady();
-        if (VersionInfo.FortniteVersion < 3.4)
-            FindFlushDormancy();
-
-        GetActorLocation = (void (*)(AActor*, FFrame&, FVector*))AActor::GetDefaultObj()->GetFunction("K2_GetActorLocation")->GetNativeFunc();
         Hooking::Hook(TickFlushAddress, (void*)&UNetDriver::TickFlush, TickFlush_Prev);
     }
 
-    if (VersionInfo.FortniteVersion < 3.4 && FindFlushDormancy())
+    // Older builds need dormancy changes flushed by hand
+    if (VersionInfo.FortniteVersion < 3.4 && Calls.FlushDormancy)
     {
-        Hooking::Hook(__int64(AActor::GetDefaultObj()->GetFunction("FlushNetDormancy")->GetImpl()), (void*)&FlushNetDormancy, FlushNetDormancyOG);
-        Hooking::Hook(__int64(AActor::GetDefaultObj()->GetFunction("SetNetDormancy")->GetImpl()), (void*)&SetNetDormancy, SetNetDormancyOG);
+        auto Actor = AActor::GetDefaultObj();
+        Hooking::Hook(__int64(Actor->GetFunction("FlushNetDormancy")->GetImpl()), (void*)&FlushNetDormancy, FlushNetDormancyOG);
+        Hooking::Hook(__int64(Actor->GetFunction("SetNetDormancy")->GetImpl()), (void*)&SetNetDormancy, SetNetDormancyOG);
     }
 }

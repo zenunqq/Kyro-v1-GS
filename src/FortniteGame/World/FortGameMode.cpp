@@ -4,111 +4,151 @@
 #include "../../Kyro/Kyro/Public/Misc.h"
 #include <map>
 
+// Parts of this file are based on Erbium by plooshi (GPL-3.0): https://github.com/plooshi/Erbium
+
 static std::map<AFortPlayerControllerAthena*, double> JoinTimes;
+
+namespace
+{
+    constexpr uint8_t SimulatedProxy = 1;
+    constexpr uint8_t AutonomousProxy = 2;
+
+    // Keeps an actor awake and sent to everyone
+    void ReplicateToAll(AActor* Actor, uint8_t FallbackRole)
+    {
+        Actor->bReplicates = true;
+        Actor->bAlwaysRelevant = true;
+        if (Actor->RemoteRole == 0)
+            Actor->RemoteRole = FallbackRole;
+        Actor->NetDormancy = 0; // DORM_Awake
+    }
+
+    // Puts the game's own exec function back while this is in scope
+    class FUnhooked
+    {
+        UFunction* Function;
+        void* Hook;
+
+    public:
+        FUnhooked(FFrame& Stack, void* Original) : Function(Stack.GetCurrentNativeFunction()), Hook(Function->ExecFunction)
+        {
+            Function->ExecFunction = Original;
+        }
+
+        ~FUnhooked()
+        {
+            Function->ExecFunction = Hook;
+        }
+    };
+
+    // Newer builds make net drivers through the world context
+    UNetDriver* CreateGameNetDriver(UWorld* World, FName Name)
+    {
+        auto Engine = UEngine::GetEngine();
+
+        if (VersionInfo.FortniteVersion < 16.00)
+        {
+            auto Create = (UNetDriver* (*)(UEngine*, UWorld*, FName))FindCreateNetDriver();
+            return Create(Engine, World, Name);
+        }
+
+        auto GetContext = (void* (*)(UEngine*, UWorld*))FindGetWorldContext();
+        auto Create = (UNetDriver* (*)(UEngine*, void*, FName, int))FindCreateNetDriverWorldContext();
+        return Create(Engine, GetContext(Engine, World), Name, 0);
+    }
+
+    bool ListenOnPort(UNetDriver* Driver, UWorld* World, int Port)
+    {
+        auto SetWorld = (void (*)(UNetDriver*, UWorld*))FindSetWorld();
+        auto InitListen = (bool (*)(UNetDriver*, UWorld*, FURL*, bool, FString&))FindInitListen();
+
+        auto Url = (FURL*)calloc(1, FURL::Size());
+        Url->Port = Port;
+
+        SetWorld(Driver, World);
+
+        FString Error;
+        const bool bListening = InitListen(Driver, World, Url, false, Error);
+
+        // Set the world again now that the driver is up
+        if (bListening)
+            SetWorld(Driver, World);
+        else
+            printf("Failed to listen\n");
+
+        free(Url);
+        return bListening;
+    }
+}
 
 bool StartListen(AFortGameMode* GameMode)
 {
     auto World = UWorld::GetWorld();
-    auto Engine = UEngine::GetEngine();
     auto DriverName = FName(L"GameNetDriver");
 
     if (GameMode->GameState)
-    {
-        GameMode->GameState->bReplicates = true;
-        GameMode->GameState->bAlwaysRelevant = true;
-        if (GameMode->GameState->RemoteRole == 0)
-            GameMode->GameState->RemoteRole = 1; // ROLE_SimulatedProxy
-        GameMode->GameState->NetDormancy = 0;
-    }
+        ReplicateToAll(GameMode->GameState, SimulatedProxy);
 
     if (GameMode->HasbEnableReplicationGraph())
         GameMode->bEnableReplicationGraph = true;
 
-    UNetDriver* Driver = nullptr;
-
-    if (VersionInfo.FortniteVersion >= 16.00)
-    {
-        auto GetWorldContext = (void* (*)(UEngine*, UWorld*))FindGetWorldContext();
-        auto Create = (UNetDriver* (*)(UEngine*, void*, FName, int))FindCreateNetDriverWorldContext();
-        Driver = Create(Engine, GetWorldContext(Engine, World), DriverName, 0);
-    }
-    else
-    {
-        auto Create = (UNetDriver* (*)(UEngine*, UWorld*, FName))FindCreateNetDriver();
-        Driver = Create(Engine, World, DriverName);
-    }
-
+    UNetDriver* Driver = CreateGameNetDriver(World, DriverName);
     World->NetDriver = Driver;
     if (!Driver)
         return false;
 
+    Driver->World = World;
+    Driver->NetDriverName = DriverName;
+
     if (VersionInfo.FortniteVersion >= 20)
         Driver->NetServerMaxTickRate = 30;
 
-    Driver->NetDriverName = DriverName;
-    Driver->World = World;
-
+    // A flag after ReplicationDriver switches this driver over to Iris
     if (VersionInfo.EngineVersion >= 5.3 && Config::UseIris)
-        *(bool*)(reinterpret_cast<__int64>(&Driver->ReplicationDriver) + 0x11) = true;
+        *reinterpret_cast<bool*>(reinterpret_cast<__int64>(&Driver->ReplicationDriver) + 0x11) = true;
 
     for (int i = 0; i < World->LevelCollections.Num(); i++)
-        World->LevelCollections.Get(i, FLevelCollection::Size()).NetDriver = Driver;
+    {
+        auto& Collection = World->LevelCollections.Get(i, FLevelCollection::Size());
+        Collection.NetDriver = Driver;
+    }
 
-    FURL* Url = (FURL*)malloc(FURL::Size());
-    memset(Url, 0, FURL::Size());
-
-    int Port = Config::ServerPort;
-    Url->Port = Port;
-
-    auto SetWorld = (void (*)(UNetDriver*, UWorld*))FindSetWorld();
-    auto Listen = (bool (*)(UNetDriver*, UWorld*, FURL*, bool, FString&))FindInitListen();
-
-    SetWorld(Driver, World);
-
-    FString Error;
-    bool bListening = Listen(Driver, World, Url, false, Error);
-
-    if (bListening)
-        SetWorld(Driver, World);
-    else
-        printf("Failed to listen\n");
-
-    free(Url);
-    return bListening;
+    return ListenOnPort(Driver, World, Config::ServerPort);
 }
 
 namespace
 {
     const UFortPlaylistAthena* GetPlaylist(AFortGameStateAthena* GameState)
     {
-        if (!GameState)
-            return nullptr;
+        if (GameState)
+        {
+            if (GameState->HasCurrentPlaylistInfo())
+                return GameState->CurrentPlaylistInfo.BasePlaylist;
 
-        if (GameState->HasCurrentPlaylistInfo())
-            return GameState->CurrentPlaylistInfo.BasePlaylist;
-
-        if (GameState->HasCurrentPlaylistData())
-            return GameState->CurrentPlaylistData;
+            if (GameState->HasCurrentPlaylistData())
+                return GameState->CurrentPlaylistData;
+        }
 
         return nullptr;
     }
 
-    void SetupPlaylist(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    const UFortPlaylistAthena* LoadPlaylist()
     {
-        auto Playlist = FindObject<UFortPlaylistAthena>(Config::DefaultPlaylist);
+        if (auto Configured = FindObject<UFortPlaylistAthena>(Config::DefaultPlaylist))
+            return Configured;
 
-        if (!Playlist)
-            Playlist = FindObject<UFortPlaylistAthena>(L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo");
+        return FindObject<UFortPlaylistAthena>(L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo");
+    }
 
-        if (!Playlist || !GameState)
-            return;
-
+    // The game state keeps the playlist in one of two places, depending on the build
+    void GiveToGameState(AFortGameStateAthena* GameState, const UFortPlaylistAthena* Playlist)
+    {
         if (GameState->HasCurrentPlaylistInfo())
         {
-            auto& Info = GameState->CurrentPlaylistInfo;
-            Info.BasePlaylist = Playlist;
-            Info.PlaylistReplicationKey++;
-            Info.MarkArrayDirty();
+            auto& Current = GameState->CurrentPlaylistInfo;
+            Current.BasePlaylist = Playlist;
+            Current.PlaylistReplicationKey++;
+            Current.MarkArrayDirty();
             GameState->OnRep_CurrentPlaylistInfo();
         }
         else if (GameState->HasCurrentPlaylistData())
@@ -119,27 +159,253 @@ namespace
 
         if (GameState->HasbPlaylistDataIsLoaded())
             GameState->bPlaylistDataIsLoaded = true;
+    }
+
+    void SetupPlaylist(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        const UFortPlaylistAthena* Playlist = LoadPlaylist();
+        if (!Playlist || !GameState)
+            return;
+
+        GiveToGameState(GameState, Playlist);
 
         GameMode->CurrentPlaylistId = Playlist->PlaylistId;
-
         if (GameMode->HasCurrentPlaylistName())
             GameMode->CurrentPlaylistName = Playlist->PlaylistName;
 
-        if (GameMode->GameSession && GameMode->GameSession->HasMaxPlayers())
-            GameMode->GameSession->MaxPlayers = Playlist->MaxPlayers;
+        auto Session = GameMode->GameSession;
+        if (Session && Session->HasMaxPlayers())
+            Session->MaxPlayers = Playlist->MaxPlayers;
     }
 
-    bool CallReadyToStartMatch(AFortGameMode* Self, FFrame& Stack)
+    bool OriginalReadyToStartMatch(AFortGameMode* GameMode, FFrame& Stack)
     {
-        auto Native = Stack.GetCurrentNativeFunction();
-        auto Saved = Native->ExecFunction;
+        FUnhooked Unhooked(Stack, (void*)AFortGameMode::ReadyToStartMatch_Original);
+        return GameMode->ReadyToStartMatch();
+    }
 
-        Native->ExecFunction = (void*)AFortGameMode::ReadyToStartMatch_Original;
+    // Runs once, on the first ReadyToStartMatch: start listening and set up the match
+    void PrepareServer(AFortGameMode* GameMode)
+    {
+        StartListen(GameMode);
 
-        bool Result = Self->ReadyToStartMatch();
+        if (GameMode->HasWarmupRequiredPlayerCount())
+            GameMode->WarmupRequiredPlayerCount = 1;
 
-        Native->ExecFunction = Saved;
-        return Result;
+        if (GameMode->GameState)
+            SetupPlaylist(GameMode, GameMode->GameState);
+
+        if (GameMode->GameState)
+        {
+            auto World = UWorld::GetWorld();
+            if (World && World->NetDriver)
+                ((AActor*)GameMode->GameState)->NetDriverName = ((UNetDriver*)World->NetDriver)->NetDriverName;
+
+            auto GS = GameMode->GameState;
+            printf("GameState=%p bReplicates=%d bAlwaysRelevant=%d bNetStartup=%d RemoteRole=%d NetDormancy=%d bReplicatedHasBegunPlay=%d NetDriverName=%ls WorldNetDriver=%p MatchState=%ls\n", (void*)GS, (int)GS->bReplicates, (int)GS->bAlwaysRelevant, (int)GS->bNetStartup, (int)GS->RemoteRole, (int)GS->NetDormancy, (int)GS->bReplicatedHasBegunPlay, ((AActor*)GS)->NetDriverName.ToWString().c_str(), (void*)UWorld::GetWorld()->NetDriver, GameMode->MatchState.ToWString().c_str());
+
+            ReplicateToAll(GS, SimulatedProxy);
+            if (GS->HasbPlaylistDataIsLoaded())
+                GS->bPlaylistDataIsLoaded = true;
+            if (GS->HasbReplicatedHasBegunPlay())
+                GS->bReplicatedHasBegunPlay = true;
+            GS->ForceNetUpdate();
+        }
+
+        if (auto PawnClass = (UClass*)FindObject<UClass>(L"/Game/Athena/PlayerPawn_Athena.PlayerPawn_Athena_C"))
+            GameMode->DefaultPawnClass = PawnClass;
+    }
+
+    // The map is ready once every hook is in and there is somewhere to spawn
+    bool MarkWorldReady(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        if (!Misc::bHookedAll)
+            return false;
+
+        static auto PlayerStartClass = FindClass("PlayerStart");
+        TArray<AActor*> Starts;
+        Utils::FindAll(PlayerStartClass, Starts);
+        const bool bHasStarts = Starts.Num() > 0;
+        Starts.Free();
+
+        if (!bHasStarts)
+            return false;
+
+        GameMode->bWorldIsReady = true;
+
+        if (GameState)
+        {
+            if (GameState->HasbReplicatedHasBegunPlay())
+                GameState->bReplicatedHasBegunPlay = true;
+            if (GameState->HasbInSpawningStartup())
+                GameState->bInSpawningStartup = false;
+            if (GameState->HasVolumeManager() && GameState->VolumeManager && GameState->VolumeManager->HasbInSpawningStartup())
+                GameState->VolumeManager->bInSpawningStartup = false;
+        }
+
+        printf("World is ready\n");
+        return true;
+    }
+
+    int CountReadyPlayers()
+    {
+        TArray<AFortPlayerControllerAthena*> Controllers;
+        Utils::FindAll(Controllers);
+
+        int Ready = 0;
+        for (auto& Controller : Controllers)
+        {
+            if (!Controller || !Controller->bReadyToStartMatch)
+                continue;
+
+            auto PlayerState = Controller->PlayerState;
+            if (PlayerState && !PlayerState->bIsSpectator)
+                Ready++;
+        }
+
+        Controllers.Free();
+        return Ready;
+    }
+
+    // The volume manager's flag wins over the game state's when there is one
+    bool IsSpawningStartup(AFortGameStateAthena* GameState)
+    {
+        if (!GameState)
+            return false;
+
+        if (GameState->HasVolumeManager())
+        {
+            auto Volumes = GameState->VolumeManager;
+            if (Volumes && Volumes->HasbInSpawningStartup())
+                return Volumes->bInSpawningStartup;
+        }
+
+        return GameState->HasbInSpawningStartup() && GameState->bInSpawningStartup;
+    }
+
+    bool EnoughPlayersReady(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        static const FName WaitingToStart = FName(L"WaitingToStart");
+
+        const int Ready = CountReadyPlayers();
+        const int Needed = GameMode->HasWarmupRequiredPlayerCount() ? GameMode->WarmupRequiredPlayerCount : 1;
+        const bool bStart = GameMode->HasbWorldIsReady() && GameMode->bWorldIsReady && GameMode->MatchState == WaitingToStart &&
+                            !IsSpawningStartup(GameState) && Ready >= Needed;
+
+        if (bStart)
+            printf("Starting match, %d player(s) ready\n", Ready);
+
+        return bStart;
+    }
+
+    // Keeps pushing the warmup countdown back while the match can't start yet
+    void HoldWarmup(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        if (!GameState->HasWarmupCountdownEndTime())
+            return;
+
+        float Duration = 60.f;
+        float Now = (float)UGameplayStatics::GetTimeSeconds(UWorld::GetWorld());
+
+        GameState->WarmupCountdownStartTime = Now;
+        GameState->WarmupCountdownEndTime = Now + Duration;
+
+        if (GameMode->HasWarmupCountdownDuration())
+            GameMode->WarmupCountdownDuration = Duration;
+
+        if (GameMode->HasWarmupEarlyCountdownDuration())
+            GameMode->WarmupEarlyCountdownDuration = Duration;
+    }
+
+    AFortPlayerPawnAthena* SpawnPawnAt(AFortGameMode* GameMode, AFortPlayerControllerAthena* Controller, AActor* Spot)
+    {
+        auto PawnClass = GameMode->GetDefaultPawnClassForController(Controller);
+        return (AFortPlayerPawnAthena*)UWorld::SpawnActor(PawnClass, Spot->GetTransform(), Controller, 3);
+    }
+
+    // Squad ids count up from the first playable team
+    void AssignSquad(AFortPlayerStateAthena* PlayerState)
+    {
+        if (!PlayerState->HasSquadId())
+            return;
+
+        PlayerState->SquadId = PlayerState->TeamIndex - 3;
+        PlayerState->OnRep_SquadId();
+    }
+
+    // Adds the player to the game state's list of match members
+    void AddToMemberList(AFortGameStateAthena* GameState, AFortPlayerStateAthena* PlayerState)
+    {
+        if (!GameState || !GameState->HasGameMemberInfoArray())
+            return;
+
+        auto Entry = (FGameMemberInfo*)calloc(1, FGameMemberInfo::Size());
+        Entry->ReplicationID = -1;
+        Entry->ReplicationKey = -1;
+        Entry->MostRecentArrayReplicationKey = -1;
+        Entry->SquadId = PlayerState->SquadId;
+        Entry->TeamIndex = PlayerState->TeamIndex;
+
+        // FUniqueNetIdRepl has no members here, so "=" would copy nothing
+        if (PlayerState->HasUniqueID())
+            memcpy(&Entry->MemberUniqueId, &PlayerState->UniqueID, FUniqueNetIdRepl::Size());
+        else if (PlayerState->HasUniqueId())
+            memcpy(&Entry->MemberUniqueId, &PlayerState->UniqueId, FUniqueNetIdRepl::Size());
+
+        auto& List = GameState->GameMemberInfoArray;
+        auto& Added = List.Members.Add(*Entry, FGameMemberInfo::Size());
+        List.MarkItemDirty(Added);
+
+        free(Entry);
+    }
+
+    void SetupPlayerState(AFortGameStateAthena* GameState, AFortPlayerStateAthena* PlayerState)
+    {
+        static int16 NextWorldPlayerId = 0;
+
+        AssignSquad(PlayerState);
+        AddToMemberList(GameState, PlayerState);
+        PlayerState->WorldPlayerId = NextWorldPlayerId++;
+
+        if (PlayerState->HasbHasFinishedLoading())
+        {
+            PlayerState->bHasFinishedLoading = true;
+            printf("Set bHasFinishedLoading for %p\n", (void*)PlayerState);
+        }
+        else
+            printf("bHasFinishedLoading property not found\n");
+
+        if (PlayerState->HasbHasStartedPlaying())
+        {
+            PlayerState->bHasStartedPlaying = true;
+            if (auto Notify = PlayerState->GetFunction("OnRep_bHasStartedPlaying"))
+                PlayerState->ProcessEvent(Notify, nullptr);
+        }
+
+        ReplicateToAll(PlayerState, SimulatedProxy);
+        PlayerState->ForceNetUpdate();
+    }
+
+    void GiveInventory(AFortPlayerControllerAthena* Controller)
+    {
+        if (!Controller->HasWorldInventory() || Controller->WorldInventory)
+            return;
+
+        const UClass* InventoryClass = nullptr;
+        if (Controller->HasWorldInventoryClass())
+            InventoryClass = Controller->WorldInventoryClass;
+        if (!InventoryClass)
+            InventoryClass = FindClass("FortInventory");
+        if (!InventoryClass)
+            return;
+
+        auto Inventory = (AFortInventory*)UWorld::SpawnActor(InventoryClass, FVector{}, FRotator{}, Controller);
+        if (!Inventory)
+            return;
+
+        Controller->WorldInventory = Inventory;
+        if (Inventory->HasInventoryType())
+            Inventory->InventoryType = 0; // the world inventory
     }
 }
 
@@ -186,133 +452,40 @@ void AFortGameMode::ReadyToStartMatch_Detour(UObject* Context, FFrame& Stack, bo
 {
     Stack.IncrementCode();
 
+    auto GameMode = (AFortGameMode*)Context;
+
+    // The lobby keeps its normal behaviour
     static auto FrontendClass = FindClass("FortGameModeFrontend");
     if (FrontendClass && Context->IsA(FrontendClass))
     {
-        *Ret = CallReadyToStartMatch((AFortGameMode*)Context, Stack);
+        *Ret = OriginalReadyToStartMatch(GameMode, Stack);
         return;
     }
 
-    auto Self = (AFortGameMode*)Context;
-
-    static bool bSetupDone = false;
-    bool bNeedSetup = Self->HasWarmupRequiredPlayerCount() ? Self->WarmupRequiredPlayerCount != 1 : !bSetupDone;
-
-    if (bNeedSetup)
+    static bool bPrepared = false;
+    if (GameMode->HasWarmupRequiredPlayerCount() ? GameMode->WarmupRequiredPlayerCount != 1 : !bPrepared)
     {
-        bSetupDone = true;
-
-        StartListen(Self);
-
-        if (Self->HasWarmupRequiredPlayerCount())
-            Self->WarmupRequiredPlayerCount = 1;
-
-        if (Self->GameState)
-            SetupPlaylist(Self, Self->GameState);
-
-        if (Self->GameState)
-        {
-            auto World = UWorld::GetWorld();
-            if (World && World->NetDriver)
-                ((AActor*)Self->GameState)->NetDriverName = ((UNetDriver*)World->NetDriver)->NetDriverName;
-
-            auto GS = Self->GameState;
-            printf("GameState=%p bReplicates=%d bAlwaysRelevant=%d bNetStartup=%d RemoteRole=%d NetDormancy=%d bReplicatedHasBegunPlay=%d NetDriverName=%ls WorldNetDriver=%p MatchState=%ls\n", (void*)GS, (int)GS->bReplicates, (int)GS->bAlwaysRelevant, (int)GS->bNetStartup, (int)GS->RemoteRole, (int)GS->NetDormancy, (int)GS->bReplicatedHasBegunPlay, ((AActor*)GS)->NetDriverName.ToWString().c_str(), (void*)UWorld::GetWorld()->NetDriver, Self->MatchState.ToWString().c_str());
-            GS->bReplicates = true;
-            GS->bAlwaysRelevant = true;
-            if (GS->RemoteRole == 0)
-                GS->RemoteRole = 1; // ROLE_SimulatedProxy
-            GS->NetDormancy = 0; // DORM_Awake
-            if (GS->HasbPlaylistDataIsLoaded())
-                GS->bPlaylistDataIsLoaded = true;
-            if (GS->HasbReplicatedHasBegunPlay())
-                GS->bReplicatedHasBegunPlay = true;
-            GS->ForceNetUpdate();
-        }
-
-        if (auto PawnClass = (UClass*)FindObject<UClass>(L"/Game/Athena/PlayerPawn_Athena.PlayerPawn_Athena_C"))
-            Self->DefaultPawnClass = PawnClass;
-
+        bPrepared = true;
+        PrepareServer(GameMode);
         *Ret = false;
         return;
     }
 
-    auto GameState = Self->GameState;
-    auto World = UWorld::GetWorld();
+    AFortGameStateAthena* GameState = GameMode->GameState;
 
-    if (!Self->HasbWorldIsReady() || !Self->bWorldIsReady)
+    if ((!GameMode->HasbWorldIsReady() || !GameMode->bWorldIsReady) && !MarkWorldReady(GameMode, GameState))
     {
-        static auto PlayerStartClass = FindClass("PlayerStart");
-        TArray<AActor*> Starts;
-        Utils::FindAll(PlayerStartClass, Starts);
-        const int StartsNum = Starts.Num();
-        Starts.Free();
-
-        if (StartsNum == 0 || !Misc::bHookedAll)
-        {
-            *Ret = false;
-            return;
-        }
-
-        Self->bWorldIsReady = true;
-        if (GameState && GameState->HasbReplicatedHasBegunPlay())
-            GameState->bReplicatedHasBegunPlay = true;
-        if (GameState && GameState->HasbInSpawningStartup())
-            GameState->bInSpawningStartup = false;
-        if (GameState && GameState->HasVolumeManager() && GameState->VolumeManager && GameState->VolumeManager->HasbInSpawningStartup())
-            GameState->VolumeManager->bInSpawningStartup = false;
-        printf("World is ready\n");
+        *Ret = false;
+        return;
     }
 
-    if (VersionInfo.EngineVersion >= 4.24 && Self->IsA(AFortGameModeAthena::StaticClass()))
-    {
-        int ReadyPlayers = 0;
-        TArray<AFortPlayerControllerAthena*> PlayerList;
-        Utils::FindAll(PlayerList);
-
-        for (auto& PlayerController : PlayerList)
-        {
-            if (!PlayerController)
-                continue;
-
-            auto PlayerState = PlayerController->PlayerState;
-            if (PlayerState && !PlayerState->bIsSpectator && PlayerController->bReadyToStartMatch)
-                ReadyPlayers++;
-        }
-
-        PlayerList.Free();
-
-        auto VolumeManager = GameState && GameState->HasVolumeManager() ? GameState->VolumeManager : nullptr;
-        bool bInSpawningStartup = VolumeManager && VolumeManager->HasbInSpawningStartup() ? VolumeManager->bInSpawningStartup
-                                                                                       : (GameState && GameState->HasbInSpawningStartup() ? GameState->bInSpawningStartup : false);
-
-        static FName WaitingToStart = FName(L"WaitingToStart");
-        *Ret = Self->HasbWorldIsReady() && Self->bWorldIsReady &&
-               Self->MatchState == WaitingToStart && !bInSpawningStartup && ReadyPlayers >= (Self->HasWarmupRequiredPlayerCount() ? Self->WarmupRequiredPlayerCount : 1);
-
-        if (*Ret)
-            printf("Starting match, %d player(s) ready\n", ReadyPlayers);
-    }
+    if (VersionInfo.EngineVersion >= 4.24 && GameMode->IsA(AFortGameModeAthena::StaticClass()))
+        *Ret = EnoughPlayersReady(GameMode, GameState);
     else
-        *Ret = CallReadyToStartMatch(Self, Stack);
+        *Ret = OriginalReadyToStartMatch(GameMode, Stack);
 
-    if (VersionInfo.FortniteVersion >= 11.00 && !*Ret && GameState)
-    {
-        float Time = (float)UGameplayStatics::GetTimeSeconds(World);
-        float WarmupDuration = 60.f;
-
-        if (GameState->HasWarmupCountdownEndTime())
-        {
-            GameState->WarmupCountdownStartTime = Time;
-            GameState->WarmupCountdownEndTime = Time + WarmupDuration;
-
-            if (Self->HasWarmupCountdownDuration())
-                Self->WarmupCountdownDuration = WarmupDuration;
-
-            if (Self->HasWarmupEarlyCountdownDuration())
-                Self->WarmupEarlyCountdownDuration = WarmupDuration;
-        }
-    }
+    if (!*Ret && GameState && VersionInfo.FortniteVersion >= 11.00)
+        HoldWarmup(GameMode, GameState);
 }
 
 void AFortGameMode::SpawnDefaultPawnFor_Detour(UObject* Context, FFrame& Stack, AActor** Ret)
@@ -330,16 +503,16 @@ void AFortGameMode::SpawnDefaultPawnFor_Detour(UObject* Context, FFrame& Stack, 
     if (!NewPlayer || !StartSpot)
         return;
 
-    AFortPlayerPawnAthena* Pawn = (AFortPlayerPawnAthena*)UWorld::SpawnActor(GameMode->GetDefaultPawnClassForController(NewPlayer), StartSpot->GetTransform(), NewPlayer, 3);
+    AFortPlayerPawnAthena* Pawn = SpawnPawnAt(GameMode, NewPlayer, StartSpot);
 
-    // Retry on other player starts, but never loop forever: that freezes the server
-    for (int i = 0; i < 20 && !Pawn; i++)
+    // Try other player starts, but never loop forever: that freezes the server
+    for (int Attempt = 0; !Pawn && Attempt < 20; Attempt++)
     {
-        auto PlayerStart = GameMode->ChoosePlayerStart(NewPlayer);
-        if (!PlayerStart)
+        AActor* OtherSpot = GameMode->ChoosePlayerStart(NewPlayer);
+        if (!OtherSpot)
             break;
 
-        Pawn = (AFortPlayerPawnAthena*)UWorld::SpawnActor(GameMode->GetDefaultPawnClassForController(NewPlayer), PlayerStart->GetTransform(), NewPlayer, 3);
+        Pawn = SpawnPawnAt(GameMode, NewPlayer, OtherSpot);
     }
 
     printf(Pawn ? "Spawned a pawn\n" : "Could not spawn a pawn\n");
@@ -359,103 +532,24 @@ void AFortGameMode::HandleStartingNewPlayer_Detour(UObject* Context, FFrame& Sta
 
     printf("Player joining\n");
 
-    static int16 WorldPlayerId = 0;
-    auto PlayerState = NewPlayer->PlayerState;
-    auto GameState = GameMode->GameState;
+    if (auto PlayerState = NewPlayer->PlayerState)
+        SetupPlayerState(GameMode->GameState, PlayerState);
 
-    if (PlayerState)
-    {
-        if (PlayerState->HasSquadId())
-        {
-            PlayerState->SquadId = PlayerState->TeamIndex - 3;
-            PlayerState->OnRep_SquadId();
-        }
-
-        if (GameState && GameState->HasGameMemberInfoArray())
-        {
-            auto Member = (FGameMemberInfo*)malloc(FGameMemberInfo::Size());
-            memset((PBYTE)Member, 0, FGameMemberInfo::Size());
-
-            Member->MostRecentArrayReplicationKey = -1;
-            Member->ReplicationID = -1;
-            Member->ReplicationKey = -1;
-            Member->TeamIndex = PlayerState->TeamIndex;
-            Member->SquadId = PlayerState->SquadId;
-
-            // FUniqueNetIdRepl has no members here, so "=" would copy nothing
-            if (PlayerState->HasUniqueID())
-                memcpy(&Member->MemberUniqueId, &PlayerState->UniqueID, FUniqueNetIdRepl::Size());
-            else if (PlayerState->HasUniqueId())
-                memcpy(&Member->MemberUniqueId, &PlayerState->UniqueId, FUniqueNetIdRepl::Size());
-
-            auto& NewMember = GameState->GameMemberInfoArray.Members.Add(*Member, FGameMemberInfo::Size());
-            GameState->GameMemberInfoArray.MarkItemDirty(NewMember);
-
-            free(Member);
-        }
-
-        PlayerState->WorldPlayerId = WorldPlayerId++;
-
-        if (PlayerState->HasbHasFinishedLoading())
-        {
-            PlayerState->bHasFinishedLoading = true;
-            printf("Set bHasFinishedLoading for %p\n", (void*)PlayerState);
-        }
-        else
-            printf("bHasFinishedLoading property not found\n");
-        if (PlayerState->HasbHasStartedPlaying())
-        {
-            PlayerState->bHasStartedPlaying = true;
-            if (auto Fn = PlayerState->GetFunction("OnRep_bHasStartedPlaying"))
-                PlayerState->ProcessEvent(Fn, nullptr);
-        }
-
-        PlayerState->bReplicates = true;
-        PlayerState->bAlwaysRelevant = true;
-        if (PlayerState->RemoteRole == 0)
-            PlayerState->RemoteRole = 1; // ROLE_SimulatedProxy
-        PlayerState->NetDormancy = 0;
-        PlayerState->ForceNetUpdate();
-    }
-
-    auto WorldForTime = UWorld::GetWorld();
-    if (WorldForTime)
-        JoinTimes[NewPlayer] = UGameplayStatics::GetTimeSeconds(WorldForTime);
+    if (auto World = UWorld::GetWorld())
+        JoinTimes[NewPlayer] = UGameplayStatics::GetTimeSeconds(World);
 
     if (!NewPlayer->HasbHasServerFinishedLoading())
         printf("bHasServerFinishedLoading property not found\n");
     if (NewPlayer->HasbHasClientFinishedLoading())
         NewPlayer->bHasClientFinishedLoading = true;
 
-    NewPlayer->bReplicates = true;
-    NewPlayer->bAlwaysRelevant = true;
-    if (NewPlayer->RemoteRole == 0)
-        NewPlayer->RemoteRole = 2; // ROLE_AutonomousProxy
-    NewPlayer->NetDormancy = 0;
+    ReplicateToAll(NewPlayer, AutonomousProxy);
     NewPlayer->ForceNetUpdate();
 
-    if (NewPlayer->HasWorldInventory() && !NewPlayer->WorldInventory)
-    {
-        const UClass* InventoryClass = NewPlayer->HasWorldInventoryClass() && NewPlayer->WorldInventoryClass ? NewPlayer->WorldInventoryClass : FindClass("FortInventory");
+    GiveInventory(NewPlayer);
 
-        if (InventoryClass)
-        {
-            auto Inventory = (AFortInventory*)UWorld::SpawnActor(InventoryClass, FVector{}, FRotator{}, NewPlayer);
-
-            if (Inventory)
-            {
-                NewPlayer->WorldInventory = Inventory;
-
-                if (Inventory->HasInventoryType())
-                    Inventory->InventoryType = 0;
-            }
-        }
-    }
-
-    auto Native = Stack.GetCurrentNativeFunction();
-    Native->ExecFunction = (void*)HandleStartingNewPlayer_Original;
+    FUnhooked Unhooked(Stack, (void*)HandleStartingNewPlayer_Original);
     GameMode->HandleStartingNewPlayer(NewPlayer);
-    Native->ExecFunction = (void*)&HandleStartingNewPlayer_Detour;
 }
 
 uint8_t AFortGameMode::PickTeam_Hook(AFortGameMode* GameMode, uint8_t PreferredTeam, AFortPlayerControllerAthena* Controller)
@@ -463,18 +557,17 @@ uint8_t AFortGameMode::PickTeam_Hook(AFortGameMode* GameMode, uint8_t PreferredT
     if (!GameMode->HasWarmupRequiredPlayerCount())
         return 0;
 
-    uint8_t Team = CurrentTeam;
-    auto GameState = GameMode->GameState;
-    const UFortPlaylistAthena* Playlist = GetPlaylist(GameState);
-    int32 SquadSize = Playlist ? Playlist->MaxSquadSize : 0;
-
-    if (SquadSize <= 0)
+    // Fill one squad, then move on to the next team
+    const UFortPlaylistAthena* Playlist = GetPlaylist(GameMode->GameState);
+    int32 SquadSize = Playlist ? Playlist->MaxSquadSize : 1;
+    if (SquadSize < 1)
         SquadSize = 1;
 
+    const uint8_t Team = CurrentTeam;
     if (++PlayersOnCurTeam >= SquadSize)
     {
-        CurrentTeam++;
         PlayersOnCurTeam = 0;
+        CurrentTeam++;
     }
 
     printf("Picked team %d\n", Team);
@@ -483,10 +576,10 @@ uint8_t AFortGameMode::PickTeam_Hook(AFortGameMode* GameMode, uint8_t PreferredT
 
 bool AFortGameMode::StartAircraftPhase_Hook(AFortGameMode* GameMode, char Phase)
 {
-    bool Result = StartAircraftPhase_Original(GameMode, Phase);
+    const bool bStarted = StartAircraftPhase_Original(GameMode, Phase);
 
     printf("Aircraft phase started\n");
-    return Result;
+    return bStarted;
 }
 
 void AFortGameModeAthena::OnAircraftExitedDropZone_Detour(UObject* Context, FFrame& Stack)
@@ -496,10 +589,6 @@ void AFortGameModeAthena::OnAircraftExitedDropZone_Detour(UObject* Context, FFra
     Stack.StepCompiledIn(&Aircraft);
     Stack.IncrementCode();
 
-    auto GameMode = (AFortGameModeAthena*)Context;
-    auto Native = Stack.GetCurrentNativeFunction();
-
-    Native->ExecFunction = (void*)OnAircraftExitedDropZone_Original;
-    GameMode->OnAircraftExitedDropZone(Aircraft);
-    Native->ExecFunction = (void*)&OnAircraftExitedDropZone_Detour;
+    FUnhooked Unhooked(Stack, (void*)OnAircraftExitedDropZone_Original);
+    ((AFortGameModeAthena*)Context)->OnAircraftExitedDropZone(Aircraft);
 }

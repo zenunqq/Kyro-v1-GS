@@ -3,237 +3,242 @@
 #include "../Public/Offsets.h"
 #include "../Public/Options.h"
 
+// Engine-level hooks and byte patches.
+// Based on Erbium by plooshi (GPL-3.0): https://github.com/plooshi/Erbium
+
 static float (*MaxTickRate_Original)(UEngine*, float, bool) = nullptr;
 static void* (*SendRequest_Original)(void*, void*, int) = nullptr;
+static int64_t (*NullGuard_Original)(int64_t, int64_t) = nullptr;
 
-// The patches below are adapted from Erbium by plooshi (GPL-3.0):
-// https://github.com/plooshi/Erbium/blob/80b0e11/Erbium/Erbium/Private/Misc.cpp
 namespace
 {
-void PatchAllNetModes(uintptr_t AttemptDeriveFromURL)
-{
-    Memcury::PE::Address add{ nullptr };
+    // Some builds inline the net mode check into its callers. Each copy compares the
+    // world's net driver with null and branches on it, so we find that compare and
+    // force it down the "no net driver" side.
 
-    const auto sizeOfImage = Memcury::PE::GetNTHeaders()->OptionalHeader.SizeOfImage;
-    const auto scanBytes = reinterpret_cast<std::uint8_t*>(Memcury::PE::GetModuleBase());
-
-    for (auto i = 0ul; i < sizeOfImage - 5; ++i)
+    struct FBranch
     {
-        if (scanBytes[i] == 0xE8 || scanBytes[i] == 0xE9)
-        {
-            if (Memcury::PE::Address(&scanBytes[i]).RelativeOffset(1).GetAs<void*>() == (void*)AttemptDeriveFromURL)
-            {
-                add = Memcury::PE::Address(&scanBytes[i]);
-
-                // scan for the read of World->NetDriver
-
-                for (auto j = 0; j > -0x100000; j--) // so we find everything. no func is actually 1mb
-                {
-                    if ((scanBytes[i + j] & 0xF8) == 0x48 && ((scanBytes[i + j + 1] & 0xFC) == 0x80 || (scanBytes[i + j + 1] & 0xF8) == 0x38) && (scanBytes[i + j + 2] & 0xF0) != 0xC0 &&
-                        (scanBytes[i + j + 2] & 0xF0) != 0xE0 && scanBytes[i + j + 2] != 0x65 && scanBytes[i + j + 2] != 0xBB && scanBytes[i + j + 3] == 0x38 &&
-                        ((scanBytes[i + j + 1] & 0xFC) != 0x80 || scanBytes[i + j + 4] == 0x0))
-                    {
-                        // now, scan for if (NetDriver) return NM_Client;
-
-                        bool found = false;
-                        for (auto k = 4; k < 0x104; k++)
-                        {
-                            if (scanBytes[i + j + k] == 0x75)
-                            {
-                                auto Scuffness = __int64(&scanBytes[i + j + k + 5]);
-
-                                if (*(uint32_t*)Scuffness != 0xF0 && (scanBytes[i + j + k + 4] != 0xC || scanBytes[i + j + k + 5] != 0xB) && scanBytes[i + j + k + 4] != 0x09)
-                                    continue;
-
-                                Hooking::Patch<uint16_t>(__int64(&scanBytes[i + j + k]), 0x9090);
-                                if ((scanBytes[i + j + 1] & 0xF8) == 0x38)
-                                    Hooking::Patch<uint32_t>(__int64(&scanBytes[i + j]), 0x90909090);
-                                else if ((scanBytes[i + j + 1] & 0xFC) == 0x80)
-                                {
-                                    DWORD og;
-                                    VirtualProtect(&scanBytes[i + j], 5, PAGE_EXECUTE_READWRITE, &og);
-                                    *(uint32*)(&scanBytes[i + j]) = 0x90909090;
-                                    *(uint8*)(&scanBytes[i + j + 4]) = 0x90;
-                                    VirtualProtect(&scanBytes[i + j], 5, og, &og);
-                                }
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j], 5);
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j + k], 2);
-                                found = true;
-                                break;
-                            }
-                            else if (scanBytes[i + j + k] == 0x74)
-                            {
-                                auto Scuffness = __int64(&scanBytes[i + j + k]);
-                                Scuffness = (Scuffness + 2) + *(int8_t*)(Scuffness + 1);
-
-                                if (*(uint32_t*)(Scuffness + 3) != 0xF0 && (*(uint8_t*)(Scuffness + 2) != 0xC || *(uint8_t*)(Scuffness + 3) != 0xB) && *(uint8_t*)(Scuffness + 2) != 0x09)
-                                    continue;
-
-                                Hooking::Patch<uint8_t>(__int64(&scanBytes[i + j + k]), 0xeb);
-                                if ((scanBytes[i + j + 1] & 0xF8) == 0x38)
-                                    Hooking::Patch<uint32_t>(__int64(&scanBytes[i + j]), 0x90909090);
-                                else if ((scanBytes[i + j + 1] & 0xFC) == 0x80)
-                                {
-                                    DWORD og;
-                                    VirtualProtect(&scanBytes[i + j], 5, PAGE_EXECUTE_READWRITE, &og);
-                                    *(uint32*)(&scanBytes[i + j]) = 0x90909090;
-                                    *(uint8*)(&scanBytes[i + j + 4]) = 0x90;
-                                    VirtualProtect(&scanBytes[i + j], 5, og, &og);
-                                }
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j], 5);
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j + k], 1);
-                                found = true;
-                                break;
-                            }
-                            else if (scanBytes[i + j + k] == 0x0F && scanBytes[i + j + k + 1] == 0x85)
-                            {
-                                auto Scuffness = __int64(&scanBytes[i + j + k + 9]);
-
-                                if (*(uint32_t*)Scuffness != 0xF0 && (scanBytes[i + j + k + 8] != 0xC || scanBytes[i + j + k + 9] != 0xB) && scanBytes[i + j + k + 8] != 0x09)
-                                    continue;
-
-                                DWORD og;
-                                VirtualProtect(&scanBytes[i + j + k], 6, PAGE_EXECUTE_READWRITE, &og);
-                                *(uint32*)(&scanBytes[i + j + k]) = 0x90909090;
-                                *(uint16*)(&scanBytes[i + j + k + 4]) = 0x9090;
-                                VirtualProtect(&scanBytes[i + j + k], 6, og, &og);
-                                if ((scanBytes[i + j + 1] & 0xF8) == 0x38)
-                                    Hooking::Patch<uint32_t>(__int64(&scanBytes[i + j]), 0x90909090);
-                                else if ((scanBytes[i + j + 1] & 0xFC) == 0x80)
-                                {
-                                    DWORD og;
-                                    VirtualProtect(&scanBytes[i + j], 5, PAGE_EXECUTE_READWRITE, &og);
-                                    *(uint32*)(&scanBytes[i + j]) = 0x90909090;
-                                    *(uint8*)(&scanBytes[i + j + 4]) = 0x90;
-                                    VirtualProtect(&scanBytes[i + j], 5, og, &og);
-                                }
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j], 5);
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j + k], 6);
-                                found = true;
-                                break;
-                            }
-                            else if (scanBytes[i + j + k] == 0x0F && scanBytes[i + j + k + 1] == 0x84)
-                            {
-                                auto Scuffness = __int64(&scanBytes[i + j + k]);
-                                Scuffness = (Scuffness + 6) + *(int32_t*)(Scuffness + 2);
-
-                                if (*(uint32_t*)(Scuffness + 3) != 0xF0 && (*(uint8_t*)(Scuffness + 2) != 0xC || *(uint8_t*)(Scuffness + 3) != 0xB) && *(uint8_t*)(Scuffness + 2) != 0x09)
-                                    continue;
-
-                                Hooking::Patch<uint16_t>(__int64(&scanBytes[i + j + k]), 0xe990);
-                                if ((scanBytes[i + j + 1] & 0xF8) == 0x38)
-                                    Hooking::Patch<uint32_t>(__int64(&scanBytes[i + j]), 0x90909090);
-                                else if ((scanBytes[i + j + 1] & 0xFC) == 0x80)
-                                {
-                                    DWORD og;
-                                    VirtualProtect(&scanBytes[i + j], 5, PAGE_EXECUTE_READWRITE, &og);
-                                    *(uint32*)(&scanBytes[i + j]) = 0x90909090;
-                                    *(uint8*)(&scanBytes[i + j + 4]) = 0x90;
-                                    VirtualProtect(&scanBytes[i + j], 5, og, &og);
-                                }
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j], 5);
-                                FlushInstructionCache(GetCurrentProcess(), &scanBytes[i + j + k], 2);
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (found)
-                            break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void HookNetModeFromURL()
-{
-    static const char* Patterns[] = {
-        "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8B C1",
-        "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 48 8B D1",
-        "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8B D1",
-        "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8B D1",
+        uint8_t* Jump;
+        int Length;
+        bool bJumpsWhenNull;
+        uint8_t* NullSide;
     };
 
-    uintptr_t AttemptDeriveFromURL = 0;
-    for (auto Pattern : Patterns)
-        if ((AttemptDeriveFromURL = Memcury::Scanner::FindPattern(Pattern).Get()))
-            break;
-
-    if (!AttemptDeriveFromURL)
+    bool ReadBranch(uint8_t* At, FBranch& Out)
     {
-        printf("Net mode function not found\n");
-        return;
+        const bool bNear = At[0] == 0x0F;
+
+        if (At[0] == 0x75)
+            Out = { At, 2, false, At + 2 };
+        else if (At[0] == 0x74)
+            Out = { At, 2, true, At + 2 + static_cast<int8_t>(At[1]) };
+        else if (bNear && At[1] == 0x85)
+            Out = { At, 6, false, At + 6 };
+        else if (bNear && At[1] == 0x84)
+            Out = { At, 6, true, At + 6 + *reinterpret_cast<int32_t*>(At + 2) };
+        else
+            return false;
+
+        return true;
     }
 
-    Hooking::Hook(AttemptDeriveFromURL, (void*)&Misc::NetMode);
-    PatchAllNetModes(AttemptDeriveFromURL);
-}
+    // Tells the net mode branch apart from other null checks on the same member
+    bool IsNetModeSide(const uint8_t* Code)
+    {
+        return *reinterpret_cast<const uint32_t*>(Code + 3) == 0xF0
+            || (Code[2] == 0x0C && Code[3] == 0x0B)
+            || Code[2] == 0x09;
+    }
 
-uint32_t CheckCheckpointHeartBeat()
-{
-    return -1;
-}
+    // REX.W cmp of a member at offset 0x38 (the net driver) against zero or a register
+    bool IsNetDriverCompare(const uint8_t* Code)
+    {
+        if ((Code[0] & 0xF8) != 0x48)
+            return false;
 
-bool RetFalse()
-{
-    return false;
-}
+        const bool bImmediate = (Code[1] & 0xFC) == 0x80;
+        if (!bImmediate && (Code[1] & 0xF8) != 0x38)
+            return false;
 
-__int64 (*CrashSomethingOG)(__int64 a1, __int64 a2);
-__int64 CrashSomething(__int64 a1, __int64 a2)
-{
-    if (!a1)
+        const uint8_t Operand = Code[2];
+        if ((Operand & 0xF0) == 0xC0 || (Operand & 0xF0) == 0xE0 || Operand == 0x65 || Operand == 0xBB)
+            return false;
+
+        return Code[3] == 0x38 && (!bImmediate || Code[4] == 0);
+    }
+
+    void WriteNops(uint8_t* At, int Count)
+    {
+        for (int i = 0; i < Count; ++i)
+            Hooking::Patch<uint8_t>(reinterpret_cast<uintptr_t>(At + i), 0x90);
+
+        FlushInstructionCache(GetCurrentProcess(), At, Count);
+    }
+
+    void AlwaysTakeNullSide(const FBranch& Branch)
+    {
+        const auto Address = reinterpret_cast<uintptr_t>(Branch.Jump);
+
+        if (!Branch.bJumpsWhenNull)
+        {
+            WriteNops(Branch.Jump, Branch.Length);
+            return;
+        }
+
+        if (Branch.Length == 2)
+            Hooking::Patch<uint8_t>(Address, 0xEB); // je -> jmp
+        else
+            Hooking::Patch<uint16_t>(Address, 0xE990); // near je -> nop + jmp
+
+        FlushInstructionCache(GetCurrentProcess(), Branch.Jump, Branch.Length);
+    }
+
+    // Looks for the branch that belongs to this compare, and patches both if it is there
+    bool TryPatchCompare(uint8_t* Compare)
+    {
+        for (int Distance = 4; Distance < 0x104; ++Distance)
+        {
+            FBranch Branch;
+            if (!ReadBranch(Compare + Distance, Branch) || !IsNetModeSide(Branch.NullSide))
+                continue;
+
+            AlwaysTakeNullSide(Branch);
+            WriteNops(Compare, (Compare[1] & 0xFC) == 0x80 ? 5 : 4);
+            return true;
+        }
+
+        return false;
+    }
+
+    void PatchCheckBefore(uint8_t* Call, const uint8_t* ImageStart)
+    {
+        // No function is close to 1MB, so this always reaches the start of the caller
+        for (uint8_t* At = Call; At > ImageStart && Call - At < 0x100000; --At)
+            if (IsNetDriverCompare(At) && TryPatchCompare(At))
+                return;
+    }
+
+    void PatchInlinedNetModeChecks(uintptr_t NetModeFromURL)
+    {
+        const auto Image = reinterpret_cast<uint8_t*>(Memcury::PE::GetModuleBase());
+        const size_t Size = Memcury::PE::GetNTHeaders()->OptionalHeader.SizeOfImage;
+
+        for (size_t Offset = 0; Offset + 5 < Size; ++Offset)
+        {
+            uint8_t* Code = Image + Offset;
+            if (Code[0] != 0xE8 && Code[0] != 0xE9)
+                continue;
+
+            const auto Target = reinterpret_cast<uintptr_t>(Code) + 5 + *reinterpret_cast<int32_t*>(Code + 1);
+            if (Target == NetModeFromURL)
+                PatchCheckBefore(Code, Image);
+        }
+    }
+
+    uintptr_t FirstPattern(std::initializer_list<const char*> Patterns)
+    {
+        for (auto Pattern : Patterns)
+            if (auto Address = Memcury::Scanner::FindPattern(Pattern).Get())
+                return Address;
+
         return 0;
-
-    return CrashSomethingOG(a1, a2);
-}
-
-void PatchNewerVersions()
-{
-    const double Version = VersionInfo.FortniteVersion;
-
-    if (Version >= 17)
-    {
-        auto Address = Memcury::Scanner::FindPattern("48 89 5C 24 10 48 89 6C 24 20 56 57 41 54 41 56 41 57 48 81 EC ? ? ? ? 65 48 8B 04 25 ? ? ? ? 4C 8B F9").Get();
-
-        if (!Address)
-            Address = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 65 48 8B 04 25 ? ? ? ? 4C 8B E9").Get();
-
-        if (!Address)
-            Address = Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 6C 24 ? 56 57 41 54 41 55 41 56 48 81 EC ? ? ? ? 65 48 8B 04 25").Get();
-
-        Hooking::Hook(Address, (void*)&CheckCheckpointHeartBeat);
     }
 
-    if (Version >= 25 && Version < 28)
-        Hooking::Hook(Memcury::Scanner::FindPattern("48 89 5C ? ? 57 48 83 EC ? 48 8B D1 48 85 C9 74 ?").Get(), (void*)&RetFalse);
-
-    if (Version >= 23)
+    void HookNetModeFromURL()
     {
-        auto Pattern = Memcury::Scanner::FindPattern("48 8B 01 FF 90 ? ? ? ? 48 8B 8B ? ? ? ? 48 85 C9 74 ? 48 8B 01 FF 90 ? ? ? ? 48 8D 8B");
-        auto PatchPoint = Pattern.ScanFor(VersionInfo.EngineVersion < 5.5 ? std::vector<uint8_t>{ 0x48, 0x89, 0x5C } : std::vector<uint8_t>{ 0x40, 0x53 }, false).ScanFor({ 0x83, 0xF8, 0x02 }).Get();
+        const auto NetModeFromURL = FirstPattern({
+            "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8B C1",
+            "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 48 8B D1",
+            "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8B D1",
+            "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8B D1",
+        });
 
-        if (PatchPoint && *(uint8_t*)PatchPoint == 0x83)
-            Hooking::Patch<uint8_t>(PatchPoint + 2, 0x1);
+        if (!NetModeFromURL)
+        {
+            printf("Net mode function not found\n");
+            return;
+        }
+
+        Hooking::Hook(NetModeFromURL, (void*)&Misc::NetMode);
+        PatchInlinedNetModeChecks(NetModeFromURL);
     }
 
-    if (Version >= 24.30)
+    // Stands in for the checkpoint watchdog, which then never sees a timeout
+    uint32_t NoHeartBeat()
     {
-        auto Address = VersionInfo.EngineVersion == 5.3 ? Memcury::Scanner::FindPattern("40 53 48 83 EC ? 48 8B DA 49 8B D0 E8 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 39 83").Get()
-                                                       : Memcury::Scanner::FindPattern("48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 56 41 57 48 83 EC ? 4C 8D B1 ? ? ? ? 33 DB 49 8D 7E").Get();
+        return -1;
+    }
+
+    void DisableHeartBeat()
+    {
+        const auto Address = FirstPattern({
+            "48 89 5C 24 10 48 89 6C 24 20 56 57 41 54 41 56 41 57 48 81 EC ? ? ? ? 65 48 8B 04 25 ? ? ? ? 4C 8B F9",
+            "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 65 48 8B 04 25 ? ? ? ? 4C 8B E9",
+            "48 89 5C 24 ? 48 89 6C 24 ? 56 57 41 54 41 55 41 56 48 81 EC ? ? ? ? 65 48 8B 04 25",
+        });
+
+        Hooking::Hook(Address, (void*)&NoHeartBeat);
+    }
+
+    bool AlwaysFalse()
+    {
+        return false;
+    }
+
+    // Turns a `cmp eax, NM_ListenServer` into `cmp eax, NM_DedicatedServer`,
+    // so the code behind it treats this server the way it would a listen server
+    void AllowDedicatedServer()
+    {
+        const auto NextFunction = VersionInfo.EngineVersion < 5.5 ? std::vector<uint8_t>{ 0x48, 0x89, 0x5C } : std::vector<uint8_t>{ 0x40, 0x53 };
+
+        const auto Compare = Memcury::Scanner::FindPattern("48 8B 01 FF 90 ? ? ? ? 48 8B 8B ? ? ? ? 48 85 C9 74 ? 48 8B 01 FF 90 ? ? ? ? 48 8D 8B")
+                                 .ScanFor(NextFunction, false)
+                                 .ScanFor({ 0x83, 0xF8, 0x02 })
+                                 .Get();
+
+        if (Compare && *reinterpret_cast<uint8_t*>(Compare) == 0x83)
+            Hooking::Patch<uint8_t>(Compare + 2, 0x1);
+    }
+
+    // Skips a call that would crash because its first argument is null
+    int64_t NullGuard(int64_t Object, int64_t Argument)
+    {
+        return Object ? NullGuard_Original(Object, Argument) : 0;
+    }
+
+    void GuardNullCall()
+    {
+        uintptr_t Address = VersionInfo.EngineVersion == 5.3
+            ? FirstPattern({ "40 53 48 83 EC ? 48 8B DA 49 8B D0 E8 ? ? ? ? 48 85 C0 0F 85 ? ? ? ? 48 39 83" })
+            : FirstPattern({ "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 56 41 57 48 83 EC ? 4C 8D B1 ? ? ? ? 33 DB 49 8D 7E" });
 
         if (!Address)
-            Address = Memcury::Scanner::FindPattern("40 53 48 83 EC ? 48 8B DA 48 8B D1 48 81 C1 ? ? ? ? E8 ? ? ? ? 48 85 C0 74 ? 4C 8B 0B 45 33 C0").Get();
+            Address = FirstPattern({ "40 53 48 83 EC ? 48 8B DA 48 8B D1 48 81 C1 ? ? ? ? E8 ? ? ? ? 48 85 C0 74 ? 4C 8B 0B 45 33 C0" });
 
-        Hooking::Hook(Address, (void*)&CrashSomething, CrashSomethingOG);
+        Hooking::Hook(Address, (void*)&NullGuard, NullGuard_Original);
     }
-}
+
+    void ApplyVersionFixes()
+    {
+        const double Version = VersionInfo.FortniteVersion;
+
+        if (Version >= 17)
+            DisableHeartBeat();
+
+        if (Version >= 25 && Version < 28)
+            Hooking::Hook(FirstPattern({ "48 89 5C ? ? 57 48 83 EC ? 48 8B D1 48 85 C9 74 ?" }), (void*)&AlwaysFalse);
+
+        if (Version >= 23)
+            AllowDedicatedServer();
+
+        if (Version >= 24.30)
+            GuardNullCall();
+    }
 }
 
 int Misc::NetMode()
 {
-    return 1;
+    return 1; // NM_DedicatedServer
 }
 
 float Misc::MaxTickRate(UEngine* Engine, float DeltaSeconds, bool bSmooth)
@@ -243,20 +248,23 @@ float Misc::MaxTickRate(UEngine* Engine, float DeltaSeconds, bool bSmooth)
 
 void* Misc::SendRequest(void* Self, void* Request, int)
 {
+    constexpr int PublicCredentials = 3; // every request is sent with these
+
     if (VersionInfo.EngineVersion < 4.23)
     {
-        const __int64 FlagOffset = VersionInfo.FortniteVersion >= 4.2 ? 0x28 : 0x60;
-        *reinterpret_cast<int*>(reinterpret_cast<__int64>(Request) + FlagOffset) = 3;
+        // Older builds also keep a copy of it inside the request
+        const int Offset = VersionInfo.FortniteVersion >= 4.2 ? 0x28 : 0x60;
+        *reinterpret_cast<int*>(static_cast<uint8_t*>(Request) + Offset) = PublicCredentials;
     }
 
-    return SendRequest_Original(Self, Request, 3);
+    return SendRequest_Original(Self, Request, PublicCredentials);
 }
 
 void Misc::Hook()
 {
     const double Version = VersionInfo.FortniteVersion;
 
-    // Newer builds work out the net mode in a second, mostly inlined place
+    // On these builds hooking the URL version replaces the usual GetNetMode hook
     const bool bNetModeFromURLOnly = Version == 23.00 || (Version >= 24.30 && Version != 28.30 && Version != 29.40) || Version >= 30;
 
     if (bNetModeFromURLOnly || Version >= 28)
@@ -268,5 +276,5 @@ void Misc::Hook()
     Hooking::Hook(FindSendRequestNow(), (void*)&Misc::SendRequest, SendRequest_Original);
     Hooking::Hook(FindGetMaxTickRate(), (void*)&Misc::MaxTickRate, MaxTickRate_Original);
 
-    PatchNewerVersions();
+    ApplyVersionFixes();
 }
